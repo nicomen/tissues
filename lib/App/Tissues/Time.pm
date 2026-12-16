@@ -22,15 +22,17 @@ sub epoch {
 }
 
 # How long ago, in words: "just now", "5 min ago", "yesterday", "3 weeks ago".
+# $tiny gives "now", "5m", "1d", "3w", "2mo", "1y".
 sub ago {
-	my ($t, $now) = @_;
+	my ($t, $now, $tiny) = @_;
 	my $e = epoch($t) // return '';
 	my $s = ($now // time) - $e;
-	return 'just now' if $s < 60;
+	return $tiny ? 'now' : 'just now' if $s < 60;
 	my @units = ([ 'min', 60 ], [ 'hour', 3600 ], [ 'day', 86400 ], [ 'week', 7 * 86400 ], [ 'month', 30 * 86400 ], [ 'year', 365 * 86400 ]);
 	my ($name, $size) = @{ $units[0] };
 	for (@units) { ($name, $size) = @$_ if $s >= $_->[1] }
 	my $n = int($s / $size);
+	return $n . { min => 'm', hour => 'h', day => 'd', week => 'w', month => 'mo', year => 'y' }->{$name} if $tiny;
 	return 'yesterday' if $name eq 'day' && $n == 1;
 	return "$n $name" . ($n == 1 || $name eq 'min' ? '' : 's') . ' ago';
 }

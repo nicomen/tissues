@@ -94,6 +94,15 @@ sub getlabel {
 	return $off < length $label ? substr($label, $off) : '';
 }
 
+# Listbox makes itself focusable whenever it gets rows; a hidden list must stay
+# out of the way, or Left and Tab move to it and it draws over what is shown.
+sub values {
+	my ($this, @args) = @_;
+	my @r = $this->SUPER::values(@args);
+	$this->focusable(0) if @args && $this->hidden;
+	return wantarray ? @r : $r[0];
+}
+
 # Rows too long for the list end in … rather than Curses::UI's $.
 sub text_chop {
 	my ($this, $text, $max) = @_;
@@ -218,6 +227,22 @@ sub layout {
 	my ($this, @args) = @_;
 	$this->{-on_layout}->() if $this->{-on_layout};
 	return $this->SUPER::layout(@args);
+}
+
+# As Curses::UI's, but -on_mouse sees each event first and can keep it, when
+# no dialog is open: tissues uses it to drag the lines between panes.
+sub handle_mouse_event {
+	my ($this, $object) = @_;
+	$object //= $this;
+	my $raw = 0;
+	Curses::getmouse($raw);
+	my ($id, $x, $y, $z, $bstate) = unpack 'sx2i3l', $raw;
+	my %e = (-id => $id, -x => $x, -y => $y, -bstate => $bstate);
+	return if $object == $this && $this->{-on_mouse} && $this->{-on_mouse}->(\%e);
+	for my $o (reverse @{ $this->object_at_xy($object, $x, $y) }) {
+		my $r = $o->event_mouse(\%e);
+		last if defined $r && $r ne 'DELEGATE';
+	}
 }
 
 

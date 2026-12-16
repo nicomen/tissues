@@ -25,7 +25,7 @@ use Curses::UI;
 use File::Temp;
 use POSIX ();
 use Time::HiRes ();
-use List::Util 'max';
+use List::Util qw(max min);
 use Text::Wrap ();
 use App::Tissues::Time qw(ago stamp);
 use App::Tissues::Filter qw(parse format_filter);
@@ -55,6 +55,9 @@ Lists
   S                      sort by a column; again to reverse (or click a column name)
   C                      choose the columns to show, and their order (Shift+Up/Down)
   G                      group the items by a column, under a row for each value
+  K                      compact list: the first letters of status, assignees and labels
+  [ ]                    make the views, list or reading pane smaller or larger
+                         (or drag the line between them with the mouse)
   Enter, Space, click     on a group heading: fold or unfold it (Right unfolds, Left folds)
   z                      fold or unfold all groups
   Space                  on an item: select it; s m a l c x o * then change all selected
@@ -85,7 +88,7 @@ TEXT
 
 # The keys the footer shows: in the lists, and for an item.
 my @list_keys = ([ Enter => 'open' ], [ Space => 'select' ], [ '/' => 'filter' ], [ n => 'new view' ], [ g => 'go to #' ], [ S => 'sort' ], [ G => 'group' ], [ z => 'fold' ],
-	[ C => 'columns' ], [ F4 => 'views' ], [ P => 'pane' ], [ r => 'refresh' ], [ '?' => 'help' ], [ q => 'quit' ]);
+	[ C => 'columns' ], [ K => 'compact' ], [ F4 => 'views' ], [ P => 'pane' ], [ r => 'refresh' ], [ '?' => 'help' ], [ q => 'quit' ]);
 my @item_keys = ([ Esc => 'back' ], [ s => 'status' ], [ m => 'milestone' ], [ a => 'assignees' ], [ l => 'labels' ],
 	[ c => 'comment' ], [ x => 'close/reopen' ], [ o => 'browser' ], [ '*' => 'star' ], [ r => 'refresh' ]);
 my %theme = %App::Tissues::UI::Paint::theme;
@@ -171,6 +174,9 @@ sub run {
 
 	$win->set_binding(sub { $self->filter_form }, '/');
 	$win->set_binding(sub { $self->filter_form(new => 1) }, 'n');
+	$win->set_binding(sub { $self->toggle_compact }, 'K');
+	$win->set_binding(sub { $self->resize_focused(-1) }, '[');
+	$win->set_binding(sub { $self->resize_focused(1) }, ']');
 	$win->set_binding(sub { $self->go_to }, 'g');
 	$win->set_binding(sub { $self->choose_order }, 'S');
 	$win->set_binding(sub { $self->choose_columns }, 'C');
@@ -186,7 +192,13 @@ sub run {
 
 	$self->build_detail;
 	$self->bind_viewer($self->{pane_view}, sub { $self->{pane_item} }, sub { $self->{items_lb}->focus }, sub { $self->load_pane });
+	for my $w (@{$self}{qw(views_lb items_lb pane_view)}) {
+		$w->set_binding(sub { $self->next_focus(1) }, "\t");
+		$w->set_binding(sub { $self->next_focus(-1) }, KEY_BTAB);
+	}
 	$cui->{-on_layout} = sub { $self->arrange };
+	$cui->{-on_mouse} = sub { $self->drag(@_) };
+	$self->report_mouse_motion(1);
 	$self->arrange;
 	$win->layout;
 	# The local views and the last list show first; the tracker's views come after.
@@ -649,13 +661,15 @@ my @columns = (
 		my ($self, $i) = @_;
 		($self->{many_projects} || $self->{cur}{starred} ? ($i->{project} // '') =~ s{.*/}{}r : '') . $i->{ref};
 	} },
-	{ id => 'status', name => 'Status', max => 14, value => sub { $_[1]{status} },
+	{ id => 'status', name => 'Status', max => 14, value => sub { $_[1]{status} }, short => 'ST', compact => sub { short($_[1]{status}) },
 		colour => sub { $_[0]->status_colour($_[1]{status}) }, group => 1 },
-	{ id => 'assignee', name => 'Assignee', max => 18, empty => "none", value => sub { join ', ', @{ $_[1]{assignees} // [] } }, colour => 'cyan', group => 1 },
+	{ id => 'assignee', name => 'Assignee', max => 18, empty => "none", value => sub { join ', ', @{ $_[1]{assignees} // [] } }, colour => 'cyan', group => 1,
+		short => 'AS', compact => sub { join ' ', map { short($_) } @{ $_[1]{assignees} // [] } } },
 	{ id => 'milestone', name => 'Milestone', max => 24, value => sub { $_[1]{milestone} }, colour => 'magenta', group => 1 },
 	{ id => 'labels', name => 'Labels', max => 30, value => sub { join ', ', @{ $_[1]{labels} // [] } }, colour => 'blue',
+		short => 'LB', compact => sub { join ' ', map { short($_) } @{ $_[1]{labels} // [] } },
 		pieces => sub { $_[0]->label_pieces($_[1]) } },
-	{ id => 'updated', name => 'Updated', max => 12, value => sub { ago($_[1]{updated}) }, colour => $theme{dim} },
+	{ id => 'updated', name => 'Updated', max => 12, value => sub { ago($_[1]{updated}) }, short => 'UPD', compact => sub { ago($_[1]{updated}, undef, 1) }, colour => $theme{dim} },
 	{ id => 'project', name => 'Project', max => 30, value => sub { $_[1]{project} }, group => 1 },
 	{ id => 'state', name => 'State', max => 6, value => sub { $_[1]{state} }, group => 1,
 		colour => sub { ($_[1]{state} // '') eq 'closed' ? 'red' : 'green' } },
@@ -706,16 +720,35 @@ sub layout_columns {
 	my ($self, $items) = @_;
 	my ($x, @layout) = (4);
 	my @shown = $self->shown_columns;
+	# The sorted column has room for its arrow too.
+	my $sorted = ($self->display('order') // {})->{column} // '';
+	my $name_width = sub { length($self->column_name($_[0])) + ($_[0]{id} eq $sorted ? 2 : 0) };
 	for my $i (0 .. $#shown) {
 		my $c = $shown[$i];
 		push @layout, { %$c, x => $x };
 		# The last column takes the room that is left.
 		last if $i == $#shown;
-		# Room for the name and the sort arrow.
-		my $w = max(length($c->{label} // $c->{name}) + 2, $c->{empty} ? length $c->{empty} : 0, map { length $self->value($c->{id}, $_) } @$items);
+		# Room for the name, its arrow if sorted, and the values.
+		my $empty = $c->{empty} && !$self->compact_column($c) ? length $c->{empty} : 0;
+		my $w = max($name_width->($c), $empty, map { length $self->shown($c, $_) } @$items);
 		$w = $c->{max} if $w > $c->{max};
 		$layout[-1]{width} = $w;
 		$x += $w + 1;
+	}
+	# The title gets the room the other columns leave, wherever it is.
+	my ($title) = grep { $_->{id} eq 'title' && defined $_->{width} } @layout;
+	if ($title) {
+		# Room is kept for the last column, which has no width of its own.
+		my $last = $layout[-1];
+		my $need = $last == $title ? 0 : max($name_width->($last), map { length $self->shown($last, $_) } @$items);
+		my $room = ($self->{items_lb} ? $self->{items_lb}->canvaswidth : $COLS) - $x - 1;
+		$room -= $need;
+		my $w = max($title->{width}, $title->{width} + $room);
+		my $longest = max(0, map { length $self->shown($title, $_) } @$items);
+		$w = $longest if $w > $longest && $longest >= $title->{width};
+		my $more = $w - $title->{width};
+		$title->{width} = $w;
+		$_->{x} += $more for grep { $_->{x} > $title->{x} } @layout;
 	}
 	$self->{layout} = \@layout;
 }
@@ -841,7 +874,7 @@ sub column_header {
 	my ($text, @spans) = ('    ');
 	for my $c (@{ $self->{layout} // [] }) {
 		my $on = ($order->{column} // '') eq $c->{id};
-		my $name = uc($c->{label} // $c->{name}) . ($on ? $order->{desc} ? ' ↓' : ' ↑' : '');
+		my $name = uc($self->column_name($c)) . ($on ? $order->{desc} ? ' ↓' : ' ↑' : '');
 		$text .= ' ' x ($c->{x} - length $text);
 		push @spans, [ length $text, length $name, $on ? ($theme{accent}, 'bold') : ($theme{dim}, 'bold') ];
 		$text .= $name;
@@ -924,12 +957,33 @@ sub bind_mouse {
 sub label_pieces {
 	my ($self, $item) = @_;
 	my @l = @{ $item->{labels} // [] };
-	return map { ($_ ? [ ', ', $theme{dim} ] : ()), [ $l[$_], $self->label_colour($item, $l[$_]) ] } 0 .. $#l;
+	return map { ($_ ? [ ($self->display('compact') ? ' ' : ', '), $theme{dim} ] : ()), [ ($self->display('compact') ? short($l[$_]) : $l[$_]), $self->label_colour($item, $l[$_]) ] } 0 .. $#l;
 }
 
 sub label_colour {
 	my ($self, $item, $label) = @_;
 	return App::Tissues::UI::Paint::readable(($item->{label_colours} // {})->{$label}) // 'blue';
+}
+
+# The compact list shows the first letters of status, assignees and labels.
+sub compact_column { my ($self, $c) = @_; $c->{compact} && $self->display('compact') }
+
+sub column_name { my ($self, $c) = @_; $self->compact_column($c) ? $c->{short} : $c->{label} // $c->{name} }
+
+# A column's text for an item, as the list shows it.
+sub shown {
+	my ($self, $c, $i) = @_;
+	return $self->compact_column($c) ? $c->{compact}->($self, $i) // '' : $self->value($c->{id}, $i);
+}
+
+# The first three letters of a name, after any scope: status::QA is QA.
+sub short { my ($v) = @_; $v = ($v // '') =~ s/.*:://r; $v =~ s/^\W+//; substr $v, 0, 3 }
+
+sub toggle_compact {
+	my ($self) = @_;
+	$self->set_display(compact => !$self->display('compact'));
+	$self->show_items(keep => 1);
+	$self->message($self->display('compact') ? 'Compact list: the first letters of status, assignees and labels. K again for the full names.' : 'Full names in the list.');
 }
 
 # A column of an item's row as parts, fitted to the column's width: one part,
@@ -947,10 +1001,10 @@ sub cell_parts {
 		}
 		return @out, [ ' ' x ($left + 1) ];
 	}
-	my $v = $self->value($c->{id}, $i);
+	my $v = $self->shown($c, $i);
 	my $colour = ref $c->{colour} ? $c->{colour}->($self, $i) : $c->{colour};
 	# An empty cell can say so, dimmed.
-	($v, $colour) = ($c->{empty}, $theme{dim}) if $v eq '' && $c->{empty};
+	($v, $colour) = ($self->compact_column($c) ? '-' : $c->{empty}, $theme{dim}) if $v eq '' && $c->{empty};
 	return [ $w ? fit($v, $w) . ' ' : $v, $colour ? $colour : () ];
 }
 
@@ -1482,7 +1536,7 @@ sub arrange {
 	my ($rv, $rp) = @{$self}{qw(rule_views rule_pane)};
 	my $place = sub { my $w = shift; @$w{qw(-x -y -width -height)} = @_; $w->show };
 	my $sidebar = $self->{store}->get('sidebar') // 1;
-	my $sw = 28;
+	my $sw = $sidebar ? $self->sidebar_width($cols) : 0;
 	my $x = $sidebar ? $sw + 1 : 0;
 	my $w = $cols - $x;
 	my @joins;
@@ -1494,13 +1548,13 @@ sub arrange {
 		$_->hide for $views, $rv;
 	}
 	if ($self->pane eq 'below') {
-		my $ih = max(6, int($h * 0.4));
+		my $ih = $self->list_size($h);
 		$place->($items, $x, $top, $w, $ih);
 		$rp->{-vertical} = 0;
 		$place->($rp, $x, $top + $ih, $w, 1);
 		$place->($pane, $x, $top + $ih + 1, $w, $h - $ih - 1);
 	} elsif ($self->pane eq 'beside') {
-		my $iw = max(40, int($w * 0.45));
+		my $iw = $self->list_size($w);
 		$place->($items, $x, $top, $iw, $h);
 		$rp->{-vertical} = 1;
 		$place->($rp, $x + $iw, $top, 1, $h);
@@ -1510,6 +1564,9 @@ sub arrange {
 		$place->($items, $x, $top, $w, $h);
 		$_->hide for $pane, $rp;
 	}
+	# Where the dividers are, for dragging them with the mouse.
+	$self->{dividers} = { sidebar => $sidebar ? $sw : undef, top => $top, height => $h, x => $x,
+		pane => $self->pane eq 'beside' ? $x + $self->list_size($w) : $self->pane eq 'below' ? $top + $self->list_size($h) : undef };
 	$self->{rule_top}{-joins} = $self->{rule_bottom}{-joins} = \@joins;
 	$self->{rule_bottom}{-y} = $lines - 2;
 	# Hidden widgets still take the focus in Curses::UI unless they are made unfocusable.
@@ -1524,6 +1581,125 @@ sub relayout {
 	my $f = $self->{cui}->focus_path(-1);
 	$self->{items_lb}->focus if $f->hidden;
 	$self->{cui}->draw;
+}
+
+## Pane sizes
+
+# The views' width: as chosen, within what the screen allows.
+sub sidebar_width {
+	my ($self, $cols) = @_;
+	my $w = $self->{live}{sidebar_width} // $self->{store}->get('sidebar_width') // 28;
+	return max(12, min($w, int($cols / 2)));
+}
+
+# The list's share of $room, the width or height it shares with the reading
+# pane, as chosen for the pane's place, leaving each at least a few lines.
+sub list_size {
+	my ($self, $room) = @_;
+	my $beside = $self->pane eq 'beside';
+	my $key = $beside ? 'list_beside' : 'list_below';
+	my $share = $self->{live}{$key} // $self->{store}->get($key) // ($beside ? 0.45 : 0.4);
+	my $least = $beside ? 30 : 4;
+	return max(min($least, $room - $least), min(int($room * $share + 0.5), $room - $least));
+}
+
+# Makes the views (sidebar) $cols columns wide, or the list take $n of the
+# $room it shares with the reading pane.
+sub set_sidebar_width {
+	my ($self, $cols, $live) = @_;
+	$self->set_size(sidebar_width => $cols, $live);
+}
+
+sub set_list_size {
+	my ($self, $n, $room, $live) = @_;
+	return if $room <= 0;
+	$self->set_size(($self->pane eq 'beside' ? 'list_beside' : 'list_below') => $n / $room, $live);
+}
+
+# Sets a size and lays the screen out again. While dragging ($live) it is
+# only kept in memory; it is saved when the mouse button is let go.
+sub set_size {
+	my ($self, $key, $value, $live) = @_;
+	if ($live) { $self->{live}{$key} = $value }
+	else { delete $self->{live}{$key}; $self->{store}->set($key => $value) }
+	$self->relayout;
+}
+
+# [ and ] make the focused part smaller or larger: the views, the list or the
+# reading pane.
+sub resize_focused {
+	my ($self, $step) = @_;
+	my $d = $self->{dividers} or return;
+	my $now = $self->{cui}->focus_path(-1);
+	my ($cols) = Term::ReadKey::GetTerminalSize();
+	my $beside = $self->pane eq 'beside';
+	my $room = $beside ? $cols - $d->{x} : $d->{height};
+	my $list = defined $d->{pane} ? $d->{pane} - ($beside ? $d->{x} : $d->{top}) : undef;
+	my $by = $beside || !defined $d->{pane} ? 4 : 2;
+	if ($now == $self->{views_lb}) {
+		$self->set_sidebar_width($self->sidebar_width($cols) + $step * 4);
+	} elsif ($now == $self->{pane_view} && defined $list) {
+		$self->set_list_size($list - $step * $by, $room);
+	} elsif (defined $list) {
+		$self->set_list_size($list + $step * $by, $room);
+	} elsif (defined $d->{sidebar}) {
+		# No reading pane: the list grows into the views.
+		$self->set_sidebar_width($self->sidebar_width($cols) - $step * 4);
+	}
+}
+
+# Dragging a divider with the mouse: pressed on it, released where it goes.
+# Returns true when the event was for a divider.
+sub drag {
+	my ($self, $e) = @_;
+	my $d = $self->{dividers} or return;
+	if ($e->{-bstate} & Curses::BUTTON1_PRESSED()) {
+		my $in_height = $e->{-y} >= $d->{top} && $e->{-y} < $d->{top} + $d->{height};
+		my $beside = $self->pane eq 'beside';
+		$self->{dragging} = defined $d->{sidebar} && $e->{-x} == $d->{sidebar} && $in_height ? 'sidebar'
+			: defined $d->{pane} && $beside && $e->{-x} == $d->{pane} && $in_height ? 'pane'
+			: defined $d->{pane} && !$beside && $e->{-y} == $d->{pane} && $e->{-x} >= $d->{x} ? 'pane'
+			: undef;
+		return $self->{dragging};
+	}
+	my $what = $self->{dragging} or return;
+	# While the button is held, the terminal reports each move; the line follows.
+	my $done = $e->{-bstate} & Curses::BUTTON1_RELEASED();
+	return 1 if !$done && !($e->{-bstate} & Curses::REPORT_MOUSE_POSITION());
+	delete $self->{dragging} if $done;
+	my ($cols) = Term::ReadKey::GetTerminalSize();
+	if ($what eq 'sidebar') {
+		$self->set_sidebar_width($e->{-x}, !$done);
+	} elsif ($self->pane eq 'beside') {
+		$self->set_list_size($e->{-x} - $d->{x}, $cols - $d->{x}, !$done);
+	} else {
+		$self->set_list_size($e->{-y} - $d->{top}, $d->{height}, !$done);
+	}
+	return 1;
+	return;
+}
+
+# Asks the terminal to report mouse moves while a button is held (xterm's mode
+# 1002), so a dragged line can follow the mouse. Turned off again on exit.
+my $motion_on;
+sub report_mouse_motion {
+	my ($self, $on) = @_;
+	return if !-t STDOUT || !$on == !$motion_on;
+	Curses::mousemask(Curses::ALL_MOUSE_EVENTS() | ($on ? Curses::REPORT_MOUSE_POSITION() : 0), my $old = 0);
+	syswrite STDOUT, $on ? "\e[?1002h" : "\e[?1002l";
+	$motion_on = $on;
+}
+END { syswrite STDOUT, "\e[?1002l" if $motion_on }
+
+# Tab and Shift+Tab move between the views, the items and the reading pane,
+# skipping hidden ones. Curses::UI's own Tab can land on the title line.
+sub next_focus {
+	my ($self, $step) = @_;
+	my @w = grep { !$_->hidden && $_->focusable } @{$self}{qw(views_lb items_lb pane_view)};
+	my $now = $self->{cui}->focus_path(-1);
+	my ($i) = grep { $w[$_] == $now } 0 .. $#w;
+	my $next = @w && $w[ (($i // -1) + $step) % @w ];
+	$next->focus if $next && $next != $now;
 }
 
 sub toggle_sidebar {

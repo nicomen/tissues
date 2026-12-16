@@ -20,6 +20,10 @@ my %cases = (
 	'2024-12-01T12:00:00Z' => '2 years ago',
 );
 is ago($_, $now), $cases{$_}, "$_ is $cases{$_}" for sort keys %cases;
+is ago('2026-12-16T11:59:30Z', $now, 1), 'now', 'tiny: now';
+is ago('2026-12-16T09:00:00Z', $now, 1), '3h', 'tiny: hours';
+is ago('2026-12-15T10:00:00Z', $now, 1), '1d', 'tiny: yesterday is 1d';
+is ago('2026-09-01T12:00:00Z', $now, 1), '3mo', 'tiny: months';
 is ago(undef, $now), '', 'nothing for no time';
 like stamp('2026-12-12T12:00:00Z', $now), qr/^2026-12-1[12] \d\d:\d\d, 4 days ago$/, 'stamp has both';
 
