@@ -106,6 +106,15 @@ sub search {
 	return \@items;
 }
 
+# Jira Cloud counts with approximate-count; Server and Data Center give a total.
+sub count {
+	my ($self, $f) = @_;
+	my $jql = $self->jql($f) =~ s/\s+ORDER BY .*//r;
+	return $self->{cloud} ? $self->api(POST => '3/search/approximate-count', { jql => $jql })->{count}
+		: $self->api(POST => '2/search', { jql => $jql, maxResults => 0 })->{total};
+}
+
+
 sub to_item {
 	my ($self, $i) = @_;
 	my $f = $i->{fields};

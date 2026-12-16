@@ -76,6 +76,9 @@ Signing in:
 - GitHub: `gh auth login`
 - Jira: an API token, from `token` or the variable named in `token_env`
 
+A view keeps its filter, sort, grouping and columns. Press `n` for a new
+one, pick what you want in the form, and choose "Save as a view".
+
 Press `?` in the app for all keys. `perldoc tissues` has the rest.
 
 ## Keys
@@ -83,14 +86,14 @@ Press `?` in the app for all keys. `perldoc tissues` has the rest.
 | Key | |
 |---|---|
 | `Enter` | open the view or issue; on a group heading, fold it |
-| `/` | edit the filter |
+| `/` `n` | change the filter, sort and grouping; start a new view |
 | `g` | go to an issue by number |
 | `S` `C` `G` `z` | sort, columns, group, fold all groups |
 | `F4` or `V`, `P` | show or hide the views; reading pane off, below or beside |
 | `Space` `A` `Esc` | select an issue, select all, select none |
 | `s` `m` `a` `l` | status, milestone, assignees, labels |
 | `c` `x` `o` `*` | comment, close or reopen, open in browser, star |
-| `v` `d` | save the filter as a view, delete a view |
+| `v` `d` | save as a view, delete a view |
 | `r` | refresh |
 | `q` | quit |
 

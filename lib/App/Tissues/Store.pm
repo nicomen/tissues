@@ -101,9 +101,15 @@ sub delete_view {
 sub cache_file {
 	my ($self, $key) = @_;
 	require Digest::MD5;
-	my $dir = $self->{cache_dir} //= ($ENV{XDG_CACHE_HOME} // "$ENV{HOME}/.cache") . '/tissues';
-	make_path($dir);
+	my $dir = $self->{cache_dir} //= cache_dir();
 	return "$dir/" . Digest::MD5::md5_hex($key) . '.json';
+}
+
+# Where tissues keeps what it can fetch again: ~/.cache/tissues.
+sub cache_dir {
+	my $dir = ($ENV{XDG_CACHE_HOME} // "$ENV{HOME}/.cache") . '/tissues';
+	make_path($dir);
+	return $dir;
 }
 
 sub cached {

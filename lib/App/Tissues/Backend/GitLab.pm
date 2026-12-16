@@ -61,13 +61,37 @@ sub graphql {
 	return $res->{data};
 }
 
-# The token glab keeps for this host, asked for once; '' when there is none.
+# The token for this host: GITLAB_TOKEN, or the one glab keeps. Asking glab
+# can take seconds, so its answer is kept in ~/.cache/tissues, readable only
+# by you, until GitLab refuses it. '' when there is none.
 sub token {
 	my ($self) = @_;
-	return $self->{token} //= $ENV{GITLAB_TOKEN} // do {
-		my $t = $self->{run} ? '' : `glab config get token --host \Q$self->{host}\E 2>/dev/null` // '';
-		$t =~ s/\s+//gr;
-	};
+	return $self->{token} if defined $self->{token};
+	return $self->{token} = $ENV{GITLAB_TOKEN} if $ENV{GITLAB_TOKEN};
+	return $self->{token} = '' if $self->{run};
+	my $file = $self->token_file;
+	if (open my $fh, '<', $file) {
+		my $t = <$fh> // '';
+		$t =~ s/\s+//g;
+		return $self->{token} = $t if $t ne '';
+	}
+	my $t = `glab config get token --host \Q$self->{host}\E 2>/dev/null` // '';
+	$t =~ s/\s+//g;
+	if ($t ne '') {
+		my $old = umask 077;
+		if (open my $fh, '>', "$file.tmp") {
+			print $fh "$t\n";
+			close $fh and rename "$file.tmp", $file;
+		}
+		umask $old;
+	}
+	return $self->{token} = $t;
+}
+
+sub token_file {
+	my ($self) = @_;
+	require App::Tissues::Store;
+	return App::Tissues::Store::cache_dir() . "/token-$self->{host}";
 }
 
 # Posts to the GraphQL endpoint; undef when there's no token or it's refused.
@@ -85,7 +109,9 @@ sub post {
 		content => $body,
 	});
 	if ($res->{status} == 401) {
-		# glab may have renewed it; use glab from now on.
+		# Refused: it may have expired. Forget it, so the next process asks glab
+		# again, and use glab from now on.
+		unlink $self->token_file;
 		$self->{token} = '';
 		return;
 	}
@@ -176,28 +202,41 @@ sub kind {
 
 # Lists come from the issues query: it filters the same way as workItems and
 # answers in half the time. $on_page, if given, gets each page as it comes.
-sub search {
-	my ($self, $f, $on_page) = @_;
+# The issues query for a filter: returns the query, its variables and whether
+# it asks a project or a group. $body is what to ask of the connection.
+sub issues_query {
+	my ($self, $f, $body, $paged) = @_;
 	my $path = $f->{project} || $self->project or die "No project given. Use project:group/name.\n";
 	my $kind = $self->kind($path);
 	my $args = $self->filter_args($f);
-	my %vars = (%$args, path => $path, sort => $sort{ $f->{sort} // '' } // uc($f->{sort} // 'UPDATED_DESC'));
-	my $decl = join ', ', '$path: ID!', '$sort: IssueSort', '$after: String',
+	my %vars = (%$args, path => $path);
+	$vars{sort} = $sort{ $f->{sort} // '' } // uc($f->{sort} // 'UPDATED_DESC') if $paged;
+	my $decl = join ', ', '$path: ID!', $paged ? ('$sort: IssueSort', '$after: String') : (),
 		map { "\$$_: " . ($issue_type{$_} // $arg_type{$_}) } sort keys %$args;
-	my $pass = join ', ', 'sort: $sort', 'after: $after', 'first: 100', $kind eq 'group' ? 'includeSubgroups: true' : (),
-		map { "$_: \$$_" } sort keys %$args;
-	my $query = "query($decl) { $kind(fullPath: \$path) { issues($pass) {"
-		. " pageInfo { hasNextPage endCursor } nodes { $issue_fields } } } }";
+	my $pass = join ', ', $paged ? ('sort: $sort', 'after: $after', 'first: 100') : (),
+		$kind eq 'group' ? 'includeSubgroups: true' : (), map { "$_: \$$_" } sort keys %$args;
+	return ("query($decl) { $kind(fullPath: \$path) { issues($pass) { $body } } }", \%vars, $kind);
+}
+
+sub search {
+	my ($self, $f, $on_page) = @_;
+	my ($query, $vars, $kind) = $self->issues_query($f, "pageInfo { hasNextPage endCursor } nodes { $issue_fields }", 1);
 	my @items;
 	while (1) {
-		my $conn = $self->graphql($query, \%vars)->{$kind}{issues};
+		my $conn = $self->graphql($query, $vars)->{$kind}{issues};
 		my @page = map { $self->issue_item($_) } @{ $conn->{nodes} };
 		push @items, @page;
 		$on_page->(\@page) if $on_page;
 		last if !$conn->{pageInfo}{hasNextPage} || @items >= $self->{limit};
-		$vars{after} = $conn->{pageInfo}{endCursor};
+		$vars->{after} = $conn->{pageInfo}{endCursor};
 	}
 	return \@items;
+}
+
+sub count {
+	my ($self, $f) = @_;
+	my ($query, $vars, $kind) = $self->issues_query($f, 'count');
+	return $self->graphql($query, $vars)->{$kind}{issues}{count};
 }
 
 # An item from an issues node, which has fields where a work item has widgets.

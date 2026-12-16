@@ -136,7 +136,9 @@ Local views, starred issues and display choices, kept by tissues.
 
 =item F<~/.cache/tissues/>
 
-The last list loaded for each filter, shown at once while a fresh one loads.
+The last list loaded for each filter, shown at once while a fresh one loads,
+and the GitLab token glab gives, as asking glab can take seconds. Only you
+can read the token file, and it is removed when GitLab refuses the token.
 
 =back
 

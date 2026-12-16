@@ -9,6 +9,7 @@ package App::Tissues::Backend;
 #
 # Methods:
 #   search(\%filter)                 list of items
+#   count(\%filter)                  how many items match, or undef if unknown
 #   item($item)                      the item's detail
 #   statuses($item) milestones($item) labels($item) users($item, $search)
 #                                    options for the item
@@ -57,6 +58,7 @@ sub run_json {
 	return $res;
 }
 
+sub count       { undef }
 sub views       { undef }
 sub web_url     { die "This tracker can't show a filter on the web.\n" }
 sub view_filter { die "This tracker has no saved views.\n" }

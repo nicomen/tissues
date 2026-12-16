@@ -4,7 +4,7 @@ package App::Tissues::UI;
 use strict;
 use warnings;
 use utf8;
-use Curses qw(KEY_ENTER KEY_UP KEY_DOWN KEY_LEFT KEY_RIGHT KEY_PPAGE KEY_NPAGE KEY_SR KEY_SF KEY_HOME KEY_END KEY_BTAB KEY_DC KEY_BACKSPACE KEY_F BUTTON1_CLICKED BUTTON1_DOUBLE_CLICKED BUTTON4_PRESSED BUTTON5_PRESSED $COLS $LINES);
+use Curses qw(KEY_ENTER KEY_UP KEY_DOWN KEY_LEFT KEY_RIGHT KEY_PPAGE KEY_NPAGE KEY_SR KEY_SF KEY_HOME KEY_END KEY_BTAB KEY_DC KEY_BACKSPACE KEY_F BUTTON1_CLICKED BUTTON1_DOUBLE_CLICKED BUTTON4_PRESSED $COLS $LINES);
 use Curses::UI;
 
 # Curses::UI reads its texts from Curses/UI/Language/english.pm as a file,
@@ -48,7 +48,8 @@ Lists
   Left, Right            scroll items sideways; Left at the edge goes to the views
   Mouse                  wheel scrolls, click picks, double click opens
   Enter                  open the view or item (in the reading pane when it shows)
-  /                      edit the filter
+  /                      change the filter, sort and grouping in a form
+  n                      a new view, from an empty filter
   g                      go to an item by number
   S                      sort by a column; again to reverse (or click a column name)
   C                      choose the columns to show, and their order (Shift+Up/Down)
@@ -61,7 +62,7 @@ Lists
   V, F4                  hide or show the views
   P                      reading pane: off, below the items, beside them
   t                      switch tracker
-  v                      save the filter as a view
+  v                      save the filter, sort, grouping and columns as a view
   d                      delete the highlighted view
   o                      open the highlighted view in the browser
   r, Ctrl+R, F5          refresh
@@ -82,7 +83,7 @@ Filter syntax
 TEXT
 
 # The keys the footer shows: in the lists, and for an item.
-my @list_keys = ([ Enter => 'open' ], [ Space => 'select' ], [ '/' => 'filter' ], [ g => 'go to #' ], [ S => 'sort' ], [ G => 'group' ], [ z => 'fold' ],
+my @list_keys = ([ Enter => 'open' ], [ Space => 'select' ], [ '/' => 'filter' ], [ n => 'new view' ], [ g => 'go to #' ], [ S => 'sort' ], [ G => 'group' ], [ z => 'fold' ],
 	[ C => 'columns' ], [ F4 => 'views' ], [ P => 'pane' ], [ r => 'refresh' ], [ '?' => 'help' ], [ q => 'quit' ]);
 my @item_keys = ([ Esc => 'back' ], [ s => 'status' ], [ m => 'milestone' ], [ a => 'assignees' ], [ l => 'labels' ],
 	[ c => 'comment' ], [ x => 'close/reopen' ], [ o => 'browser' ], [ '*' => 'star' ], [ r => 'refresh' ]);
@@ -167,7 +168,8 @@ sub run {
 	my $click = $items->{-mousebindings}{ BUTTON1_CLICKED() };
 	$items->set_mouse_binding(sub { my ($w, $ev, $x, $y) = @_; $y < 0 ? $self->sort_by_click($x) : ($w->do_routine($click, $ev, $x, $y), $self->toggle_fold) }, BUTTON1_CLICKED());
 
-	$win->set_binding(sub { $self->edit_filter }, '/');
+	$win->set_binding(sub { $self->filter_form }, '/');
+	$win->set_binding(sub { $self->filter_form(new => 1) }, 'n');
 	$win->set_binding(sub { $self->go_to }, 'g');
 	$win->set_binding(sub { $self->choose_order }, 'S');
 	$win->set_binding(sub { $self->choose_columns }, 'C');
@@ -663,12 +665,34 @@ my @default_columns = qw(number status assignee);
 
 sub value { my ($self, $id, $item) = @_; $column{$id}{value}->($self, $item) // '' }
 
+# Sort, grouping and columns are kept for each view: what was chosen in the
+# open view, or else what was chosen last anywhere.
+sub display {
+	my ($self, $key) = @_;
+	my $view = $self->{cur} && $self->{cur}{row} && ($self->{store}->get('view_display') // {})->{ $self->{cur}{row}{label} };
+	return $view && exists $view->{$key} ? $view->{$key} : $self->{store}->get($key);
+}
+
+sub set_display {
+	my ($self, $key, $value) = @_;
+	if (my $row = $self->{cur} && $self->{cur}{row}) {
+		my $all = $self->{store}->get('view_display') // {};
+		$all->{ $row->{label} }{$key} = $value;
+		$self->{store}->set(view_display => $all);
+	}
+	$self->{store}->set($key => $value);
+}
+
+# The wheel-down event. Older Curses modules, such as the one Debian and
+# Ubuntu package, lack the name; the value is the one ncurses 6 uses.
+sub wheel_down { Curses->can('BUTTON5_PRESSED') ? Curses::BUTTON5_PRESSED() : 2 << 20 }
+
 # The columns shown, in the order chosen with C. Title always shows, last
 # unless moved. A choice saved before columns could be moved keeps the table's order.
 sub shown_columns {
 	my ($self) = @_;
-	my $ids = $self->{store}->get('column_order') // do {
-		my %on = map { $_ => 1 } @{ $self->{store}->get('columns') // \@default_columns };
+	my $ids = $self->display('column_order') // do {
+		my %on = map { $_ => 1 } @{ $self->display('columns') // \@default_columns };
 		[ map { $_->{id} } grep { $on{ $_->{id} } } @columns ];
 	};
 	my @ids = grep { $column{$_} } @$ids;
@@ -711,7 +735,7 @@ sub compare {
 # or as the tracker sorted them when the filter has a sort:.
 sub sorted {
 	my ($self, @items) = @_;
-	my $order = $self->{store}->get('order');
+	my $order = $self->display('order');
 	return @items if !$order && $self->{cur}{filter} && $self->{cur}{filter}{sort};
 	my $by = $order ? $order->{column} : 'status';
 	my @sorted = sort { $self->compare($by, $a, $b) || $self->compare('number', $a, $b) } @items;
@@ -724,7 +748,7 @@ sub sorted {
 sub fold_key {
 	my ($self) = @_;
 	my $cur = $self->{cur} or return '';
-	return join "\0", $cur->{row} ? $cur->{row}{label} : $cur->{tracker} // '', $self->{store}->get('group') // 'milestone',
+	return join "\0", $cur->{row} ? $cur->{row}{label} : $cur->{tracker} // '', $self->display('group') // 'milestone',
 		$cur->{changed} && $cur->{filter} ? format_filter($cur->{filter}) : '';
 }
 
@@ -771,7 +795,7 @@ sub fold_all {
 # The group an item is in, or undef if the items are not grouped.
 sub group_of {
 	my ($self, $item) = @_;
-	my $group = $self->{store}->get('group') // 'milestone';
+	my $group = $self->display('group') // 'milestone';
 	return $group && $item ? $self->value($group, $item) : undef;
 }
 
@@ -790,7 +814,7 @@ sub reveal {
 sub item_rows {
 	my ($self, @items) = @_;
 	my @sorted = $self->sorted(@items);
-	my $group = $self->{store}->get('group') // 'milestone';
+	my $group = $self->display('group') // 'milestone';
 	return map { { item => $_ } } @sorted if !$group;
 	my (%in, @values);
 	for (@sorted) {
@@ -812,7 +836,7 @@ sub item_rows {
 # The names above the item columns; the sorted one has an arrow.
 sub column_header {
 	my ($self) = @_;
-	my $order = $self->{store}->get('order') // {};
+	my $order = $self->display('order') // {};
 	my ($text, @spans) = ('    ');
 	for my $c (@{ $self->{layout} // [] }) {
 		my $on = ($order->{column} // '') eq $c->{id};
@@ -830,22 +854,29 @@ sub column_header {
 # No column: status, then number.
 sub set_order {
 	my ($self, $column) = @_;
-	my $order = $self->{store}->get('order');
+	my $order = $self->display('order');
 	$order = !$column ? undef
 		: $order && $order->{column} eq $column ? { column => $column, desc => !$order->{desc} }
 		: { column => $column, desc => $column eq 'updated' };
-	$self->{store}->set(order => $order);
+	$self->set_display(order => $order);
 	$self->show_items(keep => 1);
+}
+
+# Picks a column to sort by, or the default order, which comes last so that
+# typing a column's name finds the column. $again notes the current column.
+sub pick_order {
+	my ($self, $order, $again) = @_;
+	my $default = 'Status, then number';
+	return $self->pick(title => 'Sort items by', current => [ $order ? $column{ $order->{column} }{name} : $default ],
+		options => [ (map { +{ id => $_->{id}, name => $_->{name},
+				full => $again && $order && $order->{column} eq $_->{id} ? $again : '' } } @columns),
+			{ id => '', name => $default, full => 'the default' } ]);
 }
 
 sub choose_order {
 	my ($self) = @_;
-	my $order = $self->{store}->get('order');
-	my $default = 'Status, then number';
-	my $pick = $self->pick(title => 'Sort items by',
-		current => [ $order ? $column{ $order->{column} }{name} : $default ],
-		options => [ { id => '', name => $default, full => 'the default' },
-			map { +{ id => $_->{id}, name => $_->{name}, full => $order && $order->{column} eq $_->{id} ? 'again to reverse' : '' } } @columns ]) or return;
+	my $order = $self->display('order');
+	my $pick = $self->pick_order($order, 'again to reverse') or return;
 	$self->set_order($pick->{id});
 }
 
@@ -857,17 +888,17 @@ sub choose_columns {
 	my $picks = $self->pick(title => 'Columns to show (Title always shows)', multi => 1, reorder => 1,
 		current => [ map { $_->{name} } @shown ],
 		options => [ map { +{ id => $_->{id}, name => $_->{name} } } @shown, grep { !$shown{ $_->{id} } } @columns ]) or return;
-	$self->{store}->set(column_order => [ map { $_->{id} } @$picks ]);
+	$self->set_display(column_order => [ map { $_->{id} } @$picks ]);
 	$self->show_items(keep => 1);
 }
 
 sub choose_group {
 	my ($self) = @_;
-	my $group = $self->{store}->get('group') // 'milestone';
+	my $group = $self->display('group') // 'milestone';
 	my $pick = $self->pick(title => 'Group items by',
 		current => [ $group ? $column{$group}{name} : 'Nothing' ],
 		options => [ { id => '', name => 'Nothing', full => 'one list' }, map { +{ id => $_->{id}, name => $_->{name} } } grep { $_->{group} } @columns ]) or return;
-	$self->{store}->set(group => $pick->{id});
+	$self->set_display(group => $pick->{id});
 	$self->show_items(keep => 1);
 }
 
@@ -882,7 +913,7 @@ sub sort_by_click {
 sub bind_mouse {
 	my ($self, $w, $open) = @_;
 	$w->set_mouse_binding(sub { $w->process_bindings(KEY_UP) for 1 .. 3 }, BUTTON4_PRESSED());
-	$w->set_mouse_binding(sub { $w->process_bindings(KEY_DOWN) for 1 .. 3 }, BUTTON5_PRESSED());
+	$w->set_mouse_binding(sub { $w->process_bindings(KEY_DOWN) for 1 .. 3 }, wheel_down());
 	return if !$open;
 	my $click = $w->{-mousebindings}{ BUTTON1_CLICKED() };
 	$w->set_mouse_binding(sub { $w->do_routine($click, @_[1 .. $#_]); $open->() }, BUTTON1_DOUBLE_CLICKED());
@@ -1001,25 +1032,202 @@ sub current_item {
 	return $row && $row->{item};
 }
 
-sub edit_filter {
-	my ($self) = @_;
+## The filter form
+
+# The fields of the filter form: the filter key, its name, and how it is set.
+my @form_fields = (
+	{ key => 'search', name => 'Search', kind => 'text', hint => 'words in the title or description' },
+	{ key => 'status', name => 'Status', kind => 'one', from => 'status' },
+	{ key => 'label', name => 'Labels', kind => 'many', from => 'labels' },
+	{ key => 'not_label', name => 'Without labels', kind => 'many', from => 'labels' },
+	{ key => 'milestone', name => 'Milestone', kind => 'one', from => 'milestone', extra => [qw(none any)] },
+	{ key => 'assignee', name => 'Assignee', kind => 'many', from => 'assignees', extra => [qw(me none any)] },
+	{ key => 'author', name => 'Author', kind => 'one', from => 'author', extra => ['me'] },
+	{ key => 'state', name => 'State', kind => 'one', choices => [qw(opened closed all)] },
+	{ key => 'project', name => 'Project', kind => 'text', hint => 'a project or group; empty for the tracker\'s own' },
+);
+
+# A form for the filter, with a picker for each field, and the sort and
+# grouping. new: start from no filter, for a new view.
+sub filter_form {
+	my ($self, %o) = @_;
 	my $cur = $self->{cur} // { tracker => $self->{tracker_names}[0], title => 'Search', filter => {} };
-	if ($cur->{starred}) {
-		$self->message('Starred items have no filter. Open a view or press t to pick a tracker first.');
-		return;
-	}
-	my $f = $cur->{filter};
-	my $native = $f->{native} && ref $f->{native} ? delete local $f->{native} : undef;
-	my $text = $self->ask(
-		title => "Filter for $cur->{tracker}",
-		question => "Filter, such as: label:linux status:qa milestone:\"Linux - public beta\" assignee:me some words\nPress ? in the list for every key.",
-		answer => format_filter({ map { $_ => $f->{$_} } grep { $_ ne 'dropped' } keys %$f }),
+	return $self->message('Starred items have no filter. Open a view or press t to pick a tracker first.') if $cur->{starred};
+	my $copy = sub { $self->{json}->decode($self->{json}->encode($_[0])) };
+	my %f = $o{new} ? () : %{ $copy->({ map { $_ => $cur->{filter}{$_} } grep { $_ ne 'dropped' } keys %{ $cur->{filter} // {} } }) };
+	# A saved view's own GitLab filter, which has no text form, is kept as it is.
+	my $native = ref $f{native} ? delete $f{native} : undef;
+	my ($order, $group) = ($self->display('order'), $self->display('group') // 'milestone');
+	my $cui = $self->{cui};
+	my $from = $cui->focus_path(-1);
+	my @actions = (
+		{ act => 'show', name => '▸ Show the items' },
+		{ act => 'save', name => '▸ Save as a view...' },
+		{ act => 'text', name => '▸ Edit as text...' },
 	);
-	return if !defined $text;
-	my $new = parse($text);
-	$new->{native} = $native if $native && !$new->{native};
-	$self->{cur} = { %$cur, filter => $new, changed => 1 };
+	my @rows = (@form_fields, { key => 'order', name => 'Sort' }, { key => 'group', name => 'Group' }, {}, @actions);
+	my $w = $cui->add('form', 'Window', -border => 1, -centered => 1, -title => ($o{new} ? 'New view' : "Filter: $cur->{title}") . " on $cur->{tracker}",
+		-width => ($COLS < 84 ? $COLS - 4 : 80), -height => ($LINES < @rows + 7 ? $LINES - 2 : @rows + 5));
+	my @spans;
+	my $lb = $w->add('rows', 'App::Tissues::UI::List', -spans => sub { $spans[ $_[0] ] }, -y => 0, -padbottom => 3,
+		-values => [], -labels => {}, -bar => 1, -htmltext => 0);
+	$lb->{-bindings} = { list_bindings() };
+	my $text = $w->add('text', 'App::Tissues::UI::Line', -y => -3, -width => -1, -text => '');
+	my $count = $w->add('count', 'App::Tissues::UI::Line', -y => -2, -width => -1, -text => '');
+	$w->add('hint', 'Label', -y => -1, -width => -1,
+		-text => 'Enter: change or do  Delete: clear  /: as text  Esc: cancel');
+	my $job;
+	my $show = sub {
+		my @r = map {
+			my $r = $_;
+			!$r->{name} ? +{ text => '' }
+			: $r->{act} ? +{ $self->parts([ "  $r->{name}", $theme{accent}, 'bold' ]) }
+			: +{ $self->parts([ sprintf('  %-16s', $r->{name}), $theme{dim} ],
+				$self->form_value($r, \%f, $order, $group)) };
+		} @rows;
+		@spans = map { $_->{spans} } @r;
+		my $pos = $lb->{-ypos} // 0;
+		$lb->values([ 0 .. $#r ]);
+		$lb->labels({ map { $_ => $r[$_]{text} } 0 .. $#r });
+		$lb->{-ypos} = $pos;
+		my $t = format_filter(\%f);
+		$self->set_line($text, [ ' Filter: ', $theme{dim} ], [ $t eq '' ? 'all open items' : $t ]);
+		# How many match, counted on the tracker in the background.
+		$self->stop_job($job);
+		$self->set_line($count, [ ' counting...', $theme{dim} ]);
+		my $b = $self->backend($cur->{tracker});
+		my %q = (%f, $native && !defined $f{native} ? (native => $native) : ());
+		$job = $self->background(sub { $_[0]->({ n => $b->count(\%q) }) }, sub {
+			my ($m) = @_;
+			$self->set_line($count, $m->{error} ? [ ' could not count: ' . ($m->{error} =~ s/\s+$//r), 'red' ]
+				: defined $m->{n} ? ([ " $m->{n}", 'default', 'bold' ], [ $m->{n} == 1 ? ' item matches' : ' items match', $theme{dim} ])
+				: [ ' (this tracker cannot count without loading)', $theme{dim} ]);
+			$count->intellidraw;
+		});
+		$w->intellidraw;
+	};
+	my $result;
+	my $act = sub {
+		my $r = $rows[ $lb->get_active_id // -1 ] or return;
+		if ($r->{act}) {
+			if ($r->{act} eq 'text') {
+				my $t = $self->ask(title => "Filter for $cur->{tracker}", answer => format_filter(\%f),
+					question => "Filter, such as: label:bug status:qa milestone:\"v2.0\" assignee:me some words") // return;
+				%f = %{ parse($t) };
+				return $show->();
+			}
+			$result = $r->{act};
+			return $w->loose_focus;
+		}
+		return if !$r->{key};
+		if ($r->{key} eq 'order') {
+			my $pick = $self->pick_order($order) or return;
+			my $dir = $pick->{id} && $self->pick(title => "Sort by $pick->{name}",
+				options => [ { id => 0, name => 'ascending' }, { id => 1, name => 'descending' } ]);
+			return if $pick->{id} && !$dir;
+			my $desc = $dir && $dir->{id};
+			$order = $pick->{id} ? { column => $pick->{id}, desc => $desc } : undef;
+		} elsif ($r->{key} eq 'group') {
+			my $pick = $self->pick(title => 'Group items by', current => [ $group ? $column{$group}{name} : 'Nothing' ],
+				options => [ { id => '', name => 'Nothing', full => 'one list' },
+					map { +{ id => $_->{id}, name => $_->{name} } } grep { $_->{group} } @columns ]) or return;
+			$group = $pick->{id};
+		} else {
+			$self->form_edit($r, \%f, $cur) or return;
+		}
+		$show->();
+	};
+	$lb->set_binding($act, @ENTER, ' ');
+	$lb->set_binding(sub {
+		my $r = $rows[ $lb->get_active_id // -1 ] or return;
+		if ($r->{key} && $r->{key} eq 'order') { $order = undef }
+		elsif ($r->{key} && $r->{key} eq 'group') { $group = '' }
+		elsif ($r->{key}) { delete $f{ $r->{key} } }
+		$show->();
+	}, KEY_DC, KEY_BACKSPACE, "\x7f");
+	$lb->set_binding(sub { $lb->{-ypos} = $#rows; $act->() }, '/');
+	$lb->set_binding(sub { $w->loose_focus }, $ESC);
+	$self->bind_mouse($lb, $act);
+	$show->();
+	$lb->focus;
+	$w->modalfocus;
+	$self->stop_job($job);
+	$cui->delete('form');
+	$self->refocus($from);
+	return if !$result;
+	$f{native} = $native if $native && !defined $f{native};
+	my $same = !$o{new} && $self->{json}->encode(\%f) eq $self->{json}->encode({ map { $_ => $cur->{filter}{$_} } grep { $_ ne 'dropped' } keys %{ $cur->{filter} // {} } });
+	$self->{cur} = { %$cur, filter => \%f, changed => $cur->{changed} || !$same, $o{new} ? (title => 'New view', row => undef) : () };
+	$self->set_display(order => $order);
+	$self->set_display(group => $group);
 	$self->reload;
+	$self->save_view if $result eq 'save';
+}
+
+# A field's value in the form, as parts.
+sub form_value {
+	my ($self, $r, $f, $order, $group) = @_;
+	if ($r->{key} eq 'order') {
+		return [ $order ? $column{ $order->{column} }{name} . ($order->{desc} ? ' ↓' : ' ↑') : 'status, then number' ];
+	}
+	return [ $group ? $column{$group}{name} : 'nothing' ] if $r->{key} eq 'group';
+	my $v = $f->{ $r->{key} };
+	my @v = ref $v ? @$v : defined $v ? $v : ();
+	return [ $r->{key} eq 'state' ? 'opened' : 'any', $theme{dim} ], $r->{hint} ? [ "   $r->{hint}", $theme{dim} ] : () if !@v;
+	return [ join ', ', @v ];
+}
+
+# Changes a field of the filter %$f with a picker, or by typing for text.
+# Returns whether it changed.
+sub form_edit {
+	my ($self, $r, $f, $cur) = @_;
+	my $key = $r->{key};
+	if ($r->{kind} eq 'text') {
+		my $v = $self->ask(title => $r->{name}, question => ucfirst($r->{hint}) . ':', answer => $f->{$key} // '') // return;
+		$v =~ s/^\s+|\s+$//g;
+		$v eq '' ? delete $f->{$key} : ($f->{$key} = $v);
+		return 1;
+	}
+	my @names = $r->{choices} ? @{ $r->{choices} } : $self->form_options($r, $cur);
+	my $other = { id => "\0other", name => 'Other...', full => 'type a value' };
+	my @now = ref $f->{$key} ? @{ $f->{$key} } : defined $f->{$key} ? $f->{$key} : ();
+	my %has = map { $_ => 1 } @names;
+	my @opts = (map { +{ id => $_, name => $_ } } @{ $r->{extra} // [] }, @names, grep { !$has{$_} } @now);
+	push @opts, $other if !$r->{choices};
+	my $res = $self->pick(title => $r->{name}, options => \@opts, current => \@now, multi => $r->{kind} eq 'many') // return;
+	my @picked = map { $_->{name} } ref $res eq 'ARRAY' ? @$res : $res;
+	if (grep { $_ eq $other->{name} } @picked) {
+		@picked = grep { $_ ne $other->{name} } @picked;
+		my $v = $self->ask(title => $r->{name}, question => "$r->{name}:") // return;
+		push @picked, $v if $v =~ /\S/;
+	}
+	if (!@picked) { delete $f->{$key} }
+	elsif ($r->{kind} eq 'many') { $f->{$key} = \@picked }
+	else { $f->{$key} = $picked[0] }
+	return 1;
+}
+
+# The values to offer for a field: those in the loaded items, and the
+# tracker's own list where it can give one without an item.
+sub form_options {
+	my ($self, $r, $cur) = @_;
+	my %seen;
+	my @items = @{ $self->{items} // [] };
+	my @v = map { ref $_ ? @$_ : defined $_ && $_ ne '' ? $_ : () } map { $_->{ $r->{from} } } @items;
+	my $what = { labels => 'labels', milestone => 'milestones', assignees => 'users', author => 'users' }->{ $r->{from} };
+	if ($what) {
+		my $b = $self->backend($cur->{tracker});
+		my $key = "$cur->{tracker}\0$what";
+		# Some trackers can only list these for an item; then the list's own values do.
+		$self->{form_options}{$key} //= do {
+			$self->{cui}->status('Loading...');
+			my $list = eval { $b->$what({ tracker => $cur->{tracker}, project => $cur->{filter}{project} || $b->project }) };
+			$self->{cui}->nostatus;
+			[ map { $_->{name} } @{ $list // [] } ];
+		};
+		push @v, @{ $self->{form_options}{$key} };
+	}
+	return sort { lc $a cmp lc $b } grep { !$seen{$_}++ } @v;
 }
 
 # Opens an item by its number, in the current tracker, whether or not the list shows it.
@@ -1053,7 +1261,7 @@ sub switch_tracker {
 	my $pick = $self->pick(title => 'Tracker', options => $opts) or return;
 	$self->{cur} = { tracker => $pick->{id}, title => $pick->{id}, filter => {}, changed => 1 };
 	$self->reload;
-	$self->edit_filter;
+	$self->filter_form;
 }
 
 sub save_view {
@@ -1074,6 +1282,7 @@ sub save_view {
 				{ -label => "< On $cur->{tracker} >", -value => 'remote' },
 				{ -label => '< Cancel >', -value => '' } ]) or return;
 	}
+	my %display = map { $_ => $self->display($_) } qw(order group column_order);
 	$self->guard(sub {
 		if ($where eq 'remote') {
 			my $project = $cur->{filter}{project} || $b->project;
@@ -1086,6 +1295,13 @@ sub save_view {
 		}
 		$self->load_views;
 		$cur->{title} = $name;
+		# A view saved here opens as itself, keeping the sort and grouping it was saved with.
+		if ($where ne 'remote') {
+			($cur->{row}) = grep { ($_->{label} // '') eq "local:$name" } @{ $self->{vrows} };
+			$self->set_display($_ => $display{$_}) for grep { defined $display{$_} } keys %display;
+			$self->{store}->set(last_view => "local:$name");
+			$self->mark_view;
+		}
 		$cur->{changed} = 0;
 		$self->show_items;
 		$self->message("Saved the view \"$name\"" . ($where eq 'remote' ? " on $cur->{tracker}." : '.'));

@@ -75,6 +75,13 @@ sub search {
 	return \@items;
 }
 
+sub count {
+	my ($self, $f) = @_;
+	return scalar @{ $self->search($f) } if defined $f->{number};
+	return $self->api(GET => 'search/issues?q=' . uri_escape_utf8($self->query($f)) . '&per_page=1')->{total_count};
+}
+
+
 sub to_item {
 	my ($self, $i) = @_;
 	my ($project) = ($i->{repository_url} // '') =~ m{/repos/(.+)$};
