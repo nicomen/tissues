@@ -27,6 +27,7 @@ use POSIX ();
 use Time::HiRes ();
 use List::Util 'max';
 use Text::Wrap ();
+use App::Tissues::Time qw(ago stamp);
 use App::Tissues::Filter qw(parse format_filter);
 use App::Tissues::UI::Paint;
 use JSON::PP;
@@ -654,7 +655,7 @@ my @columns = (
 	{ id => 'milestone', name => 'Milestone', max => 24, value => sub { $_[1]{milestone} }, colour => 'magenta', group => 1 },
 	{ id => 'labels', name => 'Labels', max => 30, value => sub { join ', ', @{ $_[1]{labels} // [] } }, colour => 'blue',
 		pieces => sub { $_[0]->label_pieces($_[1]) } },
-	{ id => 'updated', name => 'Updated', max => 10, value => sub { substr $_[1]{updated} // '', 0, 10 }, colour => $theme{dim} },
+	{ id => 'updated', name => 'Updated', max => 12, value => sub { ago($_[1]{updated}) }, colour => $theme{dim} },
 	{ id => 'project', name => 'Project', max => 30, value => sub { $_[1]{project} }, group => 1 },
 	{ id => 'state', name => 'State', max => 6, value => sub { $_[1]{state} }, group => 1,
 		colour => sub { ($_[1]{state} // '') eq 'closed' ? 'red' : 'green' } },
@@ -1043,7 +1044,7 @@ my @form_fields = (
 	{ key => 'milestone', name => 'Milestone', kind => 'one', from => 'milestone', extra => [qw(none any)] },
 	{ key => 'assignee', name => 'Assignee', kind => 'many', from => 'assignees', extra => [qw(me none any)] },
 	{ key => 'author', name => 'Author', kind => 'one', from => 'author', extra => ['me'] },
-	{ key => 'state', name => 'State', kind => 'one', choices => [qw(opened closed all)] },
+	{ key => 'state', name => 'Open or closed', kind => 'one', choices => [qw(opened closed all)] },
 	{ key => 'project', name => 'Project', kind => 'text', hint => 'a project or group; empty for the tracker\'s own' },
 );
 
@@ -1550,7 +1551,8 @@ sub when_loaded {
 	POSIX::strftime(POSIX::strftime('%F', localtime) eq POSIX::strftime('%F', localtime $t) ? '%H:%M' : '%b %e %H:%M', localtime $t);
 }
 
-sub when { my $t = shift // return; $t =~ s/T(\d\d:\d\d).*/ $1/r }
+# A tracker's time in your time zone, with how long ago it was.
+sub when { stamp(@_) }
 
 # Shows an item's new values in the list after a change.
 sub update_row {

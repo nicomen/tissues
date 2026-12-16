@@ -14,6 +14,7 @@ WriteMakefile(
         'Curses'           => 0,
         'Curses::UI'       => '0.9609',
         'CPAN::Meta::YAML' => 0,
+        'Time::Local'      => 0,
         'Digest::MD5'      => 0,
         'File::Temp'       => 0,
         'HTTP::Tiny'       => 0,

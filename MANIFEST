@@ -7,6 +7,7 @@ lib/App/Tissues/Backend/GitLab.pm
 lib/App/Tissues/Backend/Jira.pm
 lib/App/Tissues/Filter.pm
 lib/App/Tissues/Store.pm
+lib/App/Tissues/Time.pm
 lib/App/Tissues/UI.pm
 lib/App/Tissues/UI/Paint.pm
 LICENSE
@@ -19,3 +20,4 @@ t/backends.t
 t/filter.t
 t/paint.t
 t/store.t
+t/time.t
