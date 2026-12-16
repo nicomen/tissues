@@ -86,7 +86,7 @@ Press `?` in the app for all keys. `perldoc tissues` has the rest.
 | `/` | edit the filter |
 | `g` | go to an issue by number |
 | `S` `C` `G` `z` | sort, columns, group, fold all groups |
-| `V` `P` | show or hide the views; reading pane off, below or beside |
+| `F4` or `V`, `P` | show or hide the views; reading pane off, below or beside |
 | `Space` `A` `Esc` | select an issue, select all, select none |
 | `s` `m` `a` `l` | status, milestone, assignees, labels |
 | `c` `x` `o` `*` | comment, close or reopen, open in browser, star |

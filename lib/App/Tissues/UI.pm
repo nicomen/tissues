@@ -58,7 +58,7 @@ Lists
   Space                  on an item: select it; s m a l c x o * then change all selected
   A                      select all items, or none if all are
   Esc                    in the list: select none
-  V                      hide or show the views
+  V, F4                  hide or show the views
   P                      reading pane: off, below the items, beside them
   t                      switch tracker
   v                      save the filter as a view
@@ -83,7 +83,7 @@ TEXT
 
 # The keys the footer shows: in the lists, and for an item.
 my @list_keys = ([ Enter => 'open' ], [ Space => 'select' ], [ '/' => 'filter' ], [ g => 'go to #' ], [ S => 'sort' ], [ G => 'group' ], [ z => 'fold' ],
-	[ C => 'columns' ], [ V => 'views' ], [ P => 'pane' ], [ r => 'refresh' ], [ '?' => 'help' ], [ q => 'quit' ]);
+	[ C => 'columns' ], [ F4 => 'views' ], [ P => 'pane' ], [ r => 'refresh' ], [ '?' => 'help' ], [ q => 'quit' ]);
 my @item_keys = ([ Esc => 'back' ], [ s => 'status' ], [ m => 'milestone' ], [ a => 'assignees' ], [ l => 'labels' ],
 	[ c => 'comment' ], [ x => 'close/reopen' ], [ o => 'browser' ], [ '*' => 'star' ], [ r => 'refresh' ]);
 my %theme = %App::Tissues::UI::Paint::theme;
@@ -173,7 +173,7 @@ sub run {
 	$win->set_binding(sub { $self->choose_columns }, 'C');
 	$win->set_binding(sub { $self->choose_group }, 'G');
 	$win->set_binding(sub { $self->fold_all }, 'z');
-	$win->set_binding(sub { $self->toggle_sidebar }, 'V');
+	$win->set_binding(sub { $self->toggle_sidebar }, 'V', KEY_F(4));
 	$win->set_binding(sub { $self->cycle_pane }, 'P');
 	$win->set_binding(sub { $self->switch_tracker }, 't');
 	$win->set_binding(sub { $self->save_view }, 'v');
@@ -188,15 +188,17 @@ sub run {
 	$win->layout;
 	# The local views and the last list show first; the tracker's views come after.
 	my $last = $self->{store}->get('last_view') // '';
-	$self->load_views(local => $last !~ /^remote:/);
+	$self->load_views(local => 1);
 	my ($row) = grep { $last && ($_->{label} // '') eq $last } @{ $self->{vrows} };
-	($row) = grep { $_->{kind} } @{ $self->{vrows} } if !$row;
-	$self->open_view($row) if $row;
-	$self->{items_lb}->focus;
-	if ($last !~ /^remote:/) {
-		$cui->draw;
-		$self->load_views;
+	if (!$row && $last =~ /^remote:/) {
+		$self->{open_when_loaded} = $last;
+	} else {
+		($row) = grep { $_->{kind} } @{ $self->{vrows} } if !$row;
+		$self->open_view($row) if $row;
 	}
+	$self->{items_lb}->focus;
+	$cui->draw;
+	$self->load_views;
 	$cui->mainloop;
 }
 
@@ -239,7 +241,6 @@ sub refocus {
 sub footer_keys {
 	my ($self, $keys) = @_;
 	$self->{footer_keys} = $keys if $keys;
-	return if $self->{message_until} && $keys;
 	my $hints = sub { map { ([ " $_->[0]", $theme{accent}, 'bold' ], [ " $_->[1] ", $theme{dim} ]) } @_ };
 	$self->set_line($self->{footer}, $hints->(@{ $self->{footer_keys} // \@list_keys }));
 	$self->set_line($self->{detail_footer}, $hints->(@item_keys)) if $self->{detail_footer};
@@ -256,10 +257,10 @@ sub set_line {
 # Shows a message in the footer for a few seconds; then the keys come back.
 sub message {
 	my ($self, $text) = @_;
-	if (defined $text) {
-		$self->set_line($_, [ $text, 'default', 'bold' ]) for grep { $_ } @{$self}{qw(footer detail_footer)};
-	} else {
-		$self->footer_keys;
+	# On the line above the footer, so the keys stay in sight.
+	for my $rule (grep { $_ } @{$self}{qw(rule_bottom rule_detail)}) {
+		$rule->{-text} = $text;
+		$rule->intellidraw;
 	}
 	if (defined $text) {
 		$self->{message_until} = Time::HiRes::time() + 5;
@@ -271,34 +272,69 @@ sub message {
 
 ## Views
 
+# Lists the views: the local ones and Starred at once, the tracker's saved
+# views as they come. local: only the views kept here. cached: the tracker's
+# views as last loaded. Otherwise they load again in the background.
 sub load_views {
 	my ($self, %o) = @_;
+	if (!$o{local} && !($o{cached} && $self->{remote_rows})) {
+		$self->stop_job($self->{views_job});
+		my %got;
+		my @trackers = map { my $b = $self->{trackers}{$_}; my %seen;
+			[ $_, grep { defined && !$seen{$_}++ } $b->project, @{ $b->{view_projects} // [] } ] } @{ $self->{tracker_names} };
+		$self->{remote_rows} //= [ { text => '' }, { $self->parts([ '  loading views...', $theme{dim} ]) } ];
+		$self->{views_job} = $self->background(
+			sub {
+				my ($send) = @_;
+				for my $t (@trackers) {
+					my ($name, @projects) = @$t;
+					for my $project (@projects) {
+						my $views = eval { $self->{trackers}{$name}->views($project) };
+						$send->({ name => $name, project => $project, $@ ? (error => "$@") : (views => $views) });
+					}
+				}
+			},
+			sub { my ($m) = @_; push @{ $got{ $m->{name} } }, $m },
+			sub {
+				delete $self->{views_job};
+				$self->{remote_rows} = [ map { $self->remote_view_rows(@{ $got{$_} // [] }) } @{ $self->{tracker_names} } ];
+				$self->show_views;
+				# The view open when tissues last quit, if it is one of these.
+				my $want = delete $self->{open_when_loaded} or return;
+				my ($row) = grep { ($_->{label} // '') eq $want } @{ $self->{vrows} };
+				($row) = grep { $_->{kind} } @{ $self->{vrows} } if !$row;
+				$self->guard(sub { $self->open_view($row) }) if $row;
+			});
+	}
+	$self->{show_remote} = !$o{local};
+	$self->show_views;
+}
+
+# The rows for a tracker's saved views, from what the background job sent.
+sub remote_view_rows {
+	my ($self, @got) = @_;
+	my @rows;
+	for my $m (@got) {
+		next if !$m->{error} && !defined $m->{views};
+		push @rows, { text => '' }, { $self->section($m->{name}, $m->{project}) };
+		if ($m->{error}) {
+			push @rows, { $self->parts([ '  could not load: ' . ($m->{error} =~ s/\s+$//r), 'red' ]) };
+			next;
+		}
+		push @rows, { $self->parts([ '  no saved views', $theme{dim} ]) } if !@{ $m->{views} };
+		push @rows, map { { kind => 'remote', tracker => $m->{name}, project => $m->{project}, view => $_,
+			label => "remote:$m->{name}:$_->{id}", parts => [ [ $_->{name} ] ] } } @{ $m->{views} };
+	}
+	return @rows;
+}
+
+sub show_views {
+	my ($self) = @_;
 	my @rows = ({ $self->section('Views') });
 	push @rows, map { { kind => 'local', view => $_, label => "local:$_->{name}", parts => [ [ $_->{name} ] ] } }
 		$self->{store}->views;
 	push @rows, { kind => 'starred', label => 'starred', parts => [ [ '*', 'yellow', 'bold' ], [ ' Starred' ], [ ' · ' . scalar($self->{store}->stars), $theme{dim} ] ] };
-	# local: only the views kept here, which need no network. cached: the
-	# tracker views as last loaded, with no network either.
-	my @remote;
-	for my $name (@{ $self->{tracker_names} }) {
-		last if $o{local} || $o{cached} && $self->{remote_rows};
-		my $b = $self->{trackers}{$name};
-		my %seen;
-		for my $project (grep { defined && !$seen{$_}++ } $b->project, @{ $b->{view_projects} // [] }) {
-			my $views = eval { $b->views($project) };
-			next if !$@ && !defined $views;
-			push @remote, { text => '' }, { $self->section($name, $project) };
-			if ($@) {
-				push @remote, { $self->parts([ '  could not load: ' . ($@ =~ s/\s+$//r), 'red' ]) };
-				next;
-			}
-			push @remote, { $self->parts([ '  no saved views', $theme{dim} ]) } if !@$views;
-			push @remote, map { { kind => 'remote', tracker => $name, project => $project, view => $_,
-				label => "remote:$name:$_->{id}", parts => [ [ $_->{name} ] ] } } @$views;
-		}
-	}
-	$self->{remote_rows} = \@remote if !$o{local} && !($o{cached} && $self->{remote_rows});
-	push @rows, @{ $self->{remote_rows} // [] } if !$o{local};
+	push @rows, @{ $self->{remote_rows} // [] } if $self->{show_remote};
 	$self->{vrows} = \@rows;
 	$self->mark_view;
 }
@@ -336,19 +372,49 @@ sub open_view {
 	my ($self, $row) = @_;
 	my %cur = (row => $row);
 	$self->{selected} = {};
+	$self->stop_job($self->{filter_job});
 	if ($row->{kind} eq 'local') {
 		%cur = (%cur, title => $row->{view}{name}, tracker => $row->{view}{tracker}, filter => parse($row->{view}{filter}));
 	} elsif ($row->{kind} eq 'remote') {
-		my $f = $self->backend($row->{tracker})->view_filter($row->{project}, $row->{view}{id});
-		%cur = (%cur, title => $row->{view}{name}, tracker => $row->{tracker}, filter => $f);
+		%cur = (%cur, title => $row->{view}{name}, tracker => $row->{tracker});
+		# A saved view's filter comes from the tracker, in the background the first time.
+		my $key = $row->{label};
+		if (!$self->{view_filters}{$key}) {
+			$self->{cur} = { %cur, filter => {} };
+			$self->{items} = [];
+			$self->{loaded} = undef;
+			$self->{loading} = { tracker => $row->{tracker}, items => [] };
+			$self->mark_view;
+			$self->show_items;
+			my $b = $self->backend($row->{tracker});
+			my $f;
+			$self->{filter_job} = $self->background(
+				sub { $_[0]->({ filter => $b->view_filter($row->{project}, $row->{view}{id}) }) },
+				sub { my ($m) = @_; $f = $m->{filter}; $self->message("$row->{view}{name}: $m->{error}") if $m->{error} },
+				sub {
+					delete $self->{filter_job};
+					delete $self->{loading};
+					return $self->show_items if !$f;
+					$self->{view_filters}{$key} = $f;
+					$self->show_view({ %cur, filter => $f });
+				});
+			return;
+		}
+		$cur{filter} = $self->{view_filters}{$key};
 	} else {
 		%cur = (%cur, title => 'Starred items', starred => 1);
 	}
-	$self->{cur} = \%cur;
+	$self->show_view(\%cur);
+}
+
+# Makes %$cur the open view, and loads its items.
+sub show_view {
+	my ($self, $cur) = @_;
+	$self->{cur} = $cur;
 	$self->mark_view;
-	$self->{store}->set(last_view => $row->{label});
+	$self->{store}->set(last_view => $cur->{row}{label});
 	$self->reload;
-	my @dropped = @{ $cur{filter} && $cur{filter}{dropped} || [] };
+	my @dropped = @{ $cur->{filter} && $cur->{filter}{dropped} || [] };
 	$self->message("This view also filters on @dropped, which tissues can't use; those are left out.") if @dropped;
 }
 
@@ -537,7 +603,7 @@ sub show_header {
 	my $filter = $cur->{filter} ? format_filter({ map { $_ => $cur->{filter}{$_} } grep { $_ ne 'dropped' && $_ ne 'native' || !ref $cur->{filter}{$_} } keys %{ $cur->{filter} } }) : '';
 	$self->set_line($self->{header}, [ ' tissues', $theme{accent}, 'bold' ], [ ' › ', $theme{dim} ],
 		[ $cur->{title}, 'default', 'bold' ], $cur->{changed} ? [ ' (changed)', $theme{dim} ] : (),
-		[ '   ' . join(' · ', $cur->{tracker} ? "$cur->{tracker}: " . ($filter || 'all open items') : 'items you starred',
+		[ '   ' . join(' · ', $cur->{tracker} ? "$cur->{tracker}: " . ($self->{filter_job} ? 'loading the view...' : $filter || 'all open items') : 'items you starred',
 			scalar(@items) . ' items', $when || ()), $theme{dim} ],
 		$sel ? [ " · $sel selected", 'green', 'bold' ] : ());
 }
@@ -590,31 +656,36 @@ my @columns = (
 	{ id => 'project', name => 'Project', max => 30, value => sub { $_[1]{project} }, group => 1 },
 	{ id => 'state', name => 'State', max => 6, value => sub { $_[1]{state} }, group => 1,
 		colour => sub { ($_[1]{state} // '') eq 'closed' ? 'red' : 'green' } },
-	{ id => 'title', name => 'Title', value => sub { $_[1]{title} } },
+	{ id => 'title', name => 'Title', max => 60, value => sub { $_[1]{title} } },
 );
 my %column = map { $_->{id} => $_ } @columns;
 my @default_columns = qw(number status assignee);
 
 sub value { my ($self, $id, $item) = @_; $column{$id}{value}->($self, $item) // '' }
 
-# The columns shown, in the order chosen with C; Title last. A choice saved
-# before columns could be moved keeps the table's order.
+# The columns shown, in the order chosen with C. Title always shows, last
+# unless moved. A choice saved before columns could be moved keeps the table's order.
 sub shown_columns {
 	my ($self) = @_;
 	my $ids = $self->{store}->get('column_order') // do {
 		my %on = map { $_ => 1 } @{ $self->{store}->get('columns') // \@default_columns };
 		[ map { $_->{id} } grep { $on{ $_->{id} } } @columns ];
 	};
-	return (map { $column{$_} } grep { $column{$_} && $_ ne 'title' } @$ids), $column{title};
+	my @ids = grep { $column{$_} } @$ids;
+	push @ids, 'title' if !grep { $_ eq 'title' } @ids;
+	return map { $column{$_} } @ids;
 }
 
 # Works out where each shown column starts and how wide it is.
 sub layout_columns {
 	my ($self, $items) = @_;
 	my ($x, @layout) = (4);
-	for my $c ($self->shown_columns) {
+	my @shown = $self->shown_columns;
+	for my $i (0 .. $#shown) {
+		my $c = $shown[$i];
 		push @layout, { %$c, x => $x };
-		last if $c->{id} eq 'title';
+		# The last column takes the room that is left.
+		last if $i == $#shown;
 		# Room for the name and the sort arrow.
 		my $w = max(length($c->{label} // $c->{name}) + 2, $c->{empty} ? length $c->{empty} : 0, map { length $self->value($c->{id}, $_) } @$items);
 		$w = $c->{max} if $w > $c->{max};
@@ -781,11 +852,11 @@ sub choose_order {
 # Picks the columns and their order: the shown ones first, as they are now.
 sub choose_columns {
 	my ($self) = @_;
-	my @shown = grep { $_->{id} ne 'title' } $self->shown_columns;
+	my @shown = $self->shown_columns;
 	my %shown = map { $_->{id} => 1 } @shown;
-	my $picks = $self->pick(title => 'Columns to show (Title is always last)', multi => 1, reorder => 1,
+	my $picks = $self->pick(title => 'Columns to show (Title always shows)', multi => 1, reorder => 1,
 		current => [ map { $_->{name} } @shown ],
-		options => [ map { +{ id => $_->{id}, name => $_->{name} } } @shown, grep { !$shown{ $_->{id} } && $_->{id} ne 'title' } @columns ]) or return;
+		options => [ map { +{ id => $_->{id}, name => $_->{name} } } @shown, grep { !$shown{ $_->{id} } } @columns ]) or return;
 	$self->{store}->set(column_order => [ map { $_->{id} } @$picks ]);
 	$self->show_items(keep => 1);
 }
@@ -1048,8 +1119,9 @@ sub show_help {
 sub build_detail {
 	my ($self) = @_;
 	my $w = $self->{detail_win} = $self->{cui}->add('detail', 'Window', -title => 'Item');
-	$self->{detail_view} = $w->add('text', 'App::Tissues::UI::Viewer', -y => 0, -padbottom => 1, -ipadleft => 1,
+	$self->{detail_view} = $w->add('text', 'App::Tissues::UI::Viewer', -y => 0, -padbottom => 2, -ipadleft => 1,
 		-wrapping => 1, -title => 'Item', -text => '');
+	$self->{rule_detail} = $w->add('rule', 'App::Tissues::UI::Rule', -y => -2, -height => 1);
 	$self->{detail_footer} = $w->add('footer', 'App::Tissues::UI::Line', -y => -1, -width => -1, -text => '');
 	$self->footer_keys;
 	$self->bind_viewer($self->{detail_view}, sub { $self->{detail_item} },

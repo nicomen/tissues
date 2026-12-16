@@ -241,6 +241,7 @@ sub draw {
 package App::Tissues::UI::Rule;
 # A thin line between panes: across, or down with -vertical. On a line across,
 # -joins are the columns where lines down meet it, drawn as -join (┬ or ┴).
+# -text, if set, shows at its right end, as on a status line.
 use parent -norequire, 'Curses::UI::Widget';
 use Curses qw(doupdate);
 BEGIN { require Curses::UI::Widget }
@@ -266,6 +267,13 @@ sub draw {
 		$scr->addstring(0, 0, '─' x $w);
 		$scr->addstring(0, $_, $this->{-join} // '┼') for grep { $_ < $w } @{ $this->{-joins} // [] };
 		App::Tissues::UI::Paint::paint($scr, 0, [ [ 0, $w, $dim ] ]);
+		if (defined $this->{-text} && $this->{-text} ne '' && $w > 6) {
+			my $t = ' ' . $this->{-text} . ' ';
+			$t = substr($t, 0, $w - 5) . '… ' if length $t > $w - 3;
+			my $x = $w - length($t) - 2;
+			$scr->addstring(0, $x, $t);
+			App::Tissues::UI::Paint::paint($scr, 0, [ [ $x, length $t, 'default', 'bold' ] ]);
+		}
 	}
 	$scr->noutrefresh;
 	doupdate() unless $no_doupdate;

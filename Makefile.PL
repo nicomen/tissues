@@ -65,7 +65,8 @@ sub postamble {
 fatpack: bin/tissues
 	@# slimpack exits 0 even when tracing fails and then packs an incomplete
 	@# script, so its stderr decides; a failed build leaves tissues alone
-	slimpack --exclude Curses --exclude Term::ReadKey --include Curses::UI --include 'Curses::UI::*' --include URI::Escape --include 'App::Tissues::Backend::*' --no-rename-modules --no-rename-subs -o tissues.tmp bin/tissues 2> fatpack.err; status=$$?; cat fatpack.err >&2; \
+	@# it traces `tissues --version`, which writes no config
+	slimpack --exclude Curses --exclude Term::ReadKey --include Curses::UI --include 'Curses::UI::*' --include URI::Escape --include 'App::Tissues::Backend::*' --no-rename-modules --no-rename-subs -o tissues.tmp -- bin/tissues --version 2> fatpack.err; status=$$?; cat fatpack.err >&2; \
 	  if [ $$status -ne 0 ] || grep -Eq "compilation aborted|Can't locate" fatpack.err; then \
 	    rm -f tissues.tmp fatpack.err; echo 'slimpack failed; tissues left unchanged' >&2; exit 1; \
 	  fi; rm -f fatpack.err; mv tissues.tmp tissues; chmod +x tissues

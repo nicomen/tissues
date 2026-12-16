@@ -6,6 +6,7 @@ use lib "$FindBin::RealBin/../lib";
 use Getopt::Long ();
 use App::Tissues;
 use App::Tissues::Store;
+use App::Tissues::UI;
 
 Getopt::Long::GetOptions(\my %opt, 'version', 'help|h')
 	or die "Usage: tissues [--version] [--help]\n";
@@ -20,7 +21,6 @@ if ($opt{help}) {
 	exit;
 }
 
-require App::Tissues::UI;
 App::Tissues::UI->new(store => App::Tissues::Store->new)->run;
 
 __END__
