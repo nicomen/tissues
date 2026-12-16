@@ -1,0 +1,22 @@
+# Standard CPAN exclusions
+\bRCS\b
+\bCVS\b
+^\.git
+^\.gitignore
+^Makefile$
+^Makefile\.old$
+^blib/
+^pm_to_blib
+^MYMETA\.
+^\.DS_Store
+^fatlib/
+^fatpacker\.trace$
+^fatpack\.err$
+^tissues$
+^tissues\.tmp$
+^install\.sh$
+^\.github/
+^docs/
+^MANIFEST\.bak$
+^App-Tissues-[0-9.]+/
+^App-Tissues-.*\.tar\.gz$

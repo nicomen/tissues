@@ -1,0 +1,7 @@
+Revision history for App-Tissues
+
+0.1.0  unreleased
+    - First release: a terminal UI for GitLab, GitHub and Jira issues.
+      Browse saved and local views, filter, sort, group and fold the list,
+      read an issue in a pane, and change status, milestone, assignees and
+      labels, for one issue or several at once.

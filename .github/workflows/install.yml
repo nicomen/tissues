@@ -1,0 +1,45 @@
+name: Install script
+
+on:
+  push:
+    branches: [main]
+    paths: ['install.sh', 'tissues', '.github/workflows/install.yml']
+  pull_request:
+    paths: ['install.sh', 'tissues', '.github/workflows/install.yml']
+  schedule:
+    - cron: '14 6 * * 1'   # weekly: catches rot in the published script
+  workflow_dispatch:
+
+jobs:
+  unix:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Curses and Term::ReadKey (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libcurses-perl libterm-readkey-perl
+      - uses: shogo82148/actions-setup-perl@v1
+        if: runner.os == 'macOS'
+        with:
+          perl-version: '5.40'
+      - name: Install Curses and Term::ReadKey (macOS)
+        if: runner.os == 'macOS'
+        run: cpanm --notest Curses Term::ReadKey
+      - name: Run install.sh
+        run: sh install.sh
+      - name: Verify installed script
+        run: |
+          dest=''
+          for dir in "$HOME/.local/bin" "$HOME/bin" /usr/local/bin; do
+            if [ -x "$dir/tissues" ]; then dest="$dir/tissues"; break; fi
+          done
+          if [ -z "$dest" ]; then
+            echo "tissues not found in any install directory" >&2
+            exit 1
+          fi
+          echo "installed at: $dest"
+          "$dest" --version | grep -E '^tissues [0-9]'

@@ -1,0 +1,96 @@
+name: Test
+
+# Curses is compiled against ncurses, so the jobs install its headers first;
+# that is why this runs its own matrix instead of nicomen/perl-matrix.
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  AUTOMATED_TESTING: 1
+
+jobs:
+  dist:
+    name: Build the tarball
+    runs-on: ubuntu-latest
+    outputs:
+      tarball: ${{ steps.build.outputs.file }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: shogo82148/actions-setup-perl@v1
+        with:
+          perl-version: '5.40'
+      - name: Build
+        id: build
+        run: |
+          perl Makefile.PL
+          make manifest
+          make dist
+          mkdir -p "$RUNNER_TEMP/dist"
+          mv App-Tissues-*.tar.gz "$RUNNER_TEMP/dist/"
+          tar -xzf "$RUNNER_TEMP"/dist/*.tar.gz --wildcards --strip-components=1 -C "$RUNNER_TEMP/dist" '*/META.json'
+          echo "file=$(basename "$RUNNER_TEMP"/dist/*.tar.gz)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: ${{ runner.temp }}/dist/
+
+  linux:
+    needs: dist
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        perl: [ '5.14', '5.20', '5.26', '5.32', '5.36', '5.40' ]
+    name: Linux perl ${{ matrix.perl }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+      - name: Install ncurses headers
+        run: sudo apt-get update && sudo apt-get install -y libncurses-dev
+      - uses: shogo82148/actions-setup-perl@v1
+        with:
+          perl-version: ${{ matrix.perl }}
+      - name: Test
+        run: |
+          cpanm --notest --installdeps ${{ needs.dist.outputs.tarball }}
+          cpanm --test-only --verbose ${{ needs.dist.outputs.tarball }}
+
+  macos:
+    needs: dist
+    runs-on: macos-latest
+    name: macOS
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+      - uses: shogo82148/actions-setup-perl@v1
+        with:
+          perl-version: '5.40'
+      - name: Test
+        run: |
+          cpanm --notest --installdeps ${{ needs.dist.outputs.tarball }}
+          cpanm --test-only --verbose ${{ needs.dist.outputs.tarball }}
+
+  # publish the fatpacked script only from a main that passed every job above
+  fatpack:
+    needs: [ linux, macos ]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+      actions: write
+    uses: ./.github/workflows/fatpack.yml
+
+  # upload to CPAN from a v* tag, only once every test job above has passed
+  release:
+    needs: [ linux, macos ]
+    if: startsWith(github.ref, 'refs/tags/v')
+    uses: nicomen/perl-matrix/.github/workflows/cpan-release.yml@v1
+    with:
+      artifact: dist
+    secrets: inherit

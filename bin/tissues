@@ -1,0 +1,160 @@
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use FindBin;
+use lib "$FindBin::RealBin/../lib";
+use Getopt::Long ();
+use App::Tissues;
+use App::Tissues::Store;
+
+Getopt::Long::GetOptions(\my %opt, 'version', 'help|h')
+	or die "Usage: tissues [--version] [--help]\n";
+
+if ($opt{version}) {
+	print 'tissues ' . App::Tissues::version_string() . "\n";
+	exit;
+}
+if ($opt{help}) {
+	print "Usage: tissues [--version] [--help]\n\nPress ? in the app for keys and the filter syntax.\n"
+		. 'Trackers are set in ' . App::Tissues::Store->new->config_file . "\n";
+	exit;
+}
+
+require App::Tissues::UI;
+App::Tissues::UI->new(store => App::Tissues::Store->new)->run;
+
+__END__
+
+=encoding utf8
+
+=head1 NAME
+
+tissues - terminal UI for GitLab, GitHub and Jira issues
+
+=head1 SYNOPSIS
+
+  tissues
+  tissues --version
+  tissues --help
+
+=head1 DESCRIPTION
+
+tissues lists issues from GitLab, GitHub and Jira in the terminal, and
+lets you change them without going to the browser.
+
+You pick a view on the left and its issues show in the list. A filter
+narrows the list down, and you can keep it as a view, either on your
+machine or on the tracker itself where the tracker has saved views. You
+can sort, group and fold the list, choose its columns, and read an issue
+in a pane below or beside the list.
+
+From the list you can change the status, milestone, assignees and labels
+of an issue, close or reopen it, comment on it, or open it in the
+browser. Select several issues with Space to change them all at once.
+Star an issue to keep it at hand under Starred.
+
+Press C<?> in the app for all the keys.
+
+=head1 CONFIGURATION
+
+The first run writes F<~/.config/tissues/config.yaml>, which lists the
+trackers to show. Edit it to add your own:
+
+  trackers:
+    - name: work
+      type: gitlab
+      host: gitlab.example.com
+      project: group/project      # or a group, for all of its projects
+    - name: github
+      type: github
+      project: owner/repo         # or an owner, for all of their repositories
+    - name: jira
+      type: jira
+      url: https://example.atlassian.net
+      email: you@example.com      # leave out for a Server/Data Center token
+      token_env: JIRA_API_TOKEN   # or token: ...
+      project: ABC
+
+C<project> is where a filter looks when it names no project. On GitLab and
+Jira, the saved views of C<project> show in the sidebar; list more
+projects under C<view_projects> to see theirs too.
+
+C<status_order> sets the order statuses sort in, and C<status_colours>
+sets their colours, as a name (red, green, yellow, blue, magenta, cyan,
+white, grey) or as C<#rrggbb>:
+
+  status_order:
+    - in progress
+    - review
+    - to do
+  status_colours:
+    review: '#e5c07b'
+
+=head2 Signing in
+
+=over
+
+=item GitLab
+
+Uses the C<GITLAB_TOKEN> environment variable, or the token the C<glab>
+command keeps for the host (C<glab auth login>).
+
+=item GitHub
+
+Goes through the C<gh> command, so sign in with C<gh auth login>.
+
+=item Jira
+
+Uses an API token from C<token> or the environment variable named in
+C<token_env>. With C<email>, it signs in as on Jira Cloud; without, the
+token is sent as a Server or Data Center personal access token.
+
+=back
+
+=head1 FILTERS
+
+  label:bug -label:wontfix status:"in progress" milestone:v2.0
+  milestone:none assignee:me assignee:none author:me
+  state:closed state:all sort:created project:group/name
+  some words to search for
+
+A number, such as C<2037>, C<#2037>, C<group/project#2037> or C<ABC-12>,
+finds that issue, open or closed. C<jql:"..."> passes Jira JQL, or extra
+GitHub search terms, as they are.
+
+=head1 FILES
+
+=over
+
+=item F<~/.config/tissues/config.yaml>
+
+The trackers, written by hand.
+
+=item F<~/.config/tissues/state.json>
+
+Local views, starred issues and display choices, kept by tissues.
+
+=item F<~/.cache/tissues/>
+
+The last list loaded for each filter, shown at once while a fresh one loads.
+
+=back
+
+C<XDG_CONFIG_HOME> and C<XDG_CACHE_HOME> move these.
+
+=head1 REQUIREMENTS
+
+Perl 5.14 or newer, and the L<Curses> module, which is compiled and so is
+not inside the single-file install. L<IO::Socket::SSL> is needed for
+GitLab and Jira over HTTPS; without it, GitLab falls back to the C<glab>
+command.
+
+=head1 AUTHOR
+
+Nicolas Mendoza E<lt>mendoza@pvv.ntnu.noE<gt>
+
+=head1 LICENSE
+
+This software is licensed under the Artistic License 2.0.
+
+=cut

@@ -1,0 +1,80 @@
+name: Fatpack
+
+# Rebuilds the self-contained `tissues` script from bin/ and lib/ and commits
+# it to main, so the curl installer always gets the current code. test.yml
+# runs it once every test job has passed on main.
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: write   # push the rebuilt script
+  actions: write    # start the install-script check, see the last step
+
+jobs:
+  fatpack:
+    runs-on: ubuntu-latest
+    # only the newest push matters: its build includes everything before it
+    concurrency:
+      group: fatpack
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}   # the commit the tests passed on
+          fetch-depth: 0           # git describe stamps the build
+
+      - name: Install ncurses headers
+        run: sudo apt-get update && sudo apt-get install -y libncurses-dev
+
+      - uses: shogo82148/actions-setup-perl@v1
+        with:
+          perl-version: '5.40'
+
+      - name: Install dependencies
+        run: |
+          cpanm --notest --installdeps .
+          cpanm --notest App::SlimPacker
+
+      - name: Build
+        run: |
+          perl Makefile.PL
+          make fatpack
+
+      - name: Smoke-test the packed script
+        # outside the checkout, so nothing loads from lib/
+        run: |
+          dir=$(mktemp -d)
+          cp tissues "$dir/"
+          cd "$dir"
+          ./tissues --version | grep -E '^tissues [0-9]'
+          HOME="$dir" ./tissues --help | grep -q 'config.yaml'
+
+      - name: Commit if changed
+        id: commit
+        run: |
+          git add tissues
+          if git diff --cached --quiet; then
+            echo "tissues is up to date"
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'Rebuild fatpacked tissues'
+          # if main moved on, the newer commit's own run rebuilds tissues
+          if ! git push origin HEAD:main; then
+            git fetch -q origin main
+            [ "$(git rev-parse origin/main)" != "$GITHUB_SHA" ] || exit 1
+            echo "main moved on; skipping"
+            exit 0
+          fi
+          echo "pushed=1" >> "$GITHUB_OUTPUT"
+
+      # pushes made with GITHUB_TOKEN start no workflows, so start the
+      # install-script check for the new tissues by hand
+      - name: Check the install script
+        if: steps.commit.outputs.pushed == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run install.yml --ref main
