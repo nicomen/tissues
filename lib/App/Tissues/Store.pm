@@ -126,7 +126,12 @@ sub cache {
 	close $fh and rename "$file.tmp", $file;
 }
 
-sub star_key { join "\0", map { $_ // '' } @{ $_[1] }{qw(tracker project id)} }
+# Issues keep the key they always had; other kinds add theirs, so pipeline
+# #12 and issue #12 differ.
+sub star_key {
+	my ($self, $i) = @_;
+	join "\0", (map { $_ // '' } @{$i}{qw(tracker project id)}), ($i->{kind} // 'issue') eq 'issue' ? () : $i->{kind};
+}
 
 sub is_starred {
 	my ($self, $item) = @_;

@@ -90,6 +90,10 @@ white, grey) or as C<#rrggbb>:
   status_colours:
     review: '#e5c07b'
 
+The Inbox under My work is checked every 5 minutes, and something new in
+it shows as a desktop notification, when C<notify-send> is installed.
+C<desktop_notifications: no> turns that off.
+
 =head2 Signing in
 
 =over
@@ -121,6 +125,15 @@ token is sent as a Server or Data Center personal access token.
 A number, such as C<2037>, C<#2037>, C<group/project#2037> or C<ABC-12>,
 finds that issue, open or closed. C<jql:"..."> passes Jira JQL, or extra
 GitHub search terms, as they are.
+
+Merge requests (pull requests on GitHub) and pipelines (workflow runs) have
+their own type, with a few keys of their own:
+
+  type:mr reviewer:me author:me draft:no target:main branch:fix-crash
+  type:mr state:merged
+  type:pipeline branch:main status:failed author:me
+
+Pipelines need a project, not a group or an owner.
 
 =head1 FILES
 

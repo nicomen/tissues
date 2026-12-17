@@ -18,6 +18,7 @@ README.md
 t/00-load.t
 t/backends.t
 t/filter.t
+t/github.t
 t/paint.t
 t/store.t
 t/time.t

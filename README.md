@@ -79,6 +79,17 @@ Signing in:
 A view keeps its filter, sort, grouping and columns. Press `n` for a new
 one, pick what you want in the form, and choose "Save as a view".
 
+Merge requests, pull requests, pipelines and workflow runs are lists too:
+pick their type in the filter form (`/`), or open "To review" and "My merge
+requests" under My work. Enter on a pipeline shows its jobs, and Enter on a
+job shows its log, following it while the job runs.
+
+The Inbox under My work lists what waits for you: the GitLab to-do list,
+GitHub notifications, or Jira issues you follow that changed this week.
+tissues checks it every 5 minutes and shows new entries as desktop
+notifications. The reading pane shows what happened to an item between its
+comments, and `L` lists the messages tissues showed.
+
 Press `?` in the app for all keys. `perldoc tissues` has the rest.
 
 ## Keys
@@ -90,11 +101,16 @@ Press `?` in the app for all keys. `perldoc tissues` has the rest.
 | `g` | go to an issue by number |
 | `S` `C` `G` `z` | sort, columns, group, fold all groups |
 | `K` | compact list: the first letters of status, assignees and labels |
+| `T` | subtasks under their parents; `Right` and `Left` open and fold them |
+| `L` | what happened: the messages tissues showed, with their times |
+| `d` `D` | in the Inbox: mark an entry done, or all of them |
 | `[` `]` | make the views, list or reading pane smaller or larger; or drag the lines between them |
 | `F4` or `V`, `P` | show or hide the views; reading pane off, below or beside |
 | `Space` `A` `Esc` | select an issue, select all, select none |
 | `s` `m` `a` `l` | status, milestone, assignees, labels |
 | `c` `x` `o` `*` | comment, close or reopen, open in browser, star |
+| `M` | merge request actions: approve, merge, draft or ready, reviewers |
+| `J` `w` | a pipeline's jobs and their logs; watch a pipeline and beep when it ends |
 | `v` `d` | save as a view, delete a view |
 | `r` | refresh |
 | `q` | quit |

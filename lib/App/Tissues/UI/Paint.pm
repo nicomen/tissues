@@ -219,14 +219,40 @@ sub draw {
 
 
 package App::Tissues::UI::Root;
-# Curses::UI with -on_layout, run before each layout, as when the terminal is
-# resized, so the app can size its panes for the screen.
+# Curses::UI with -on_layout, run before each layout, and -after_layout, after
+# it, as when the terminal is resized, so the app can size its panes for the
+# screen.
 use parent -norequire, 'Curses::UI';
 
 sub layout {
 	my ($this, @args) = @_;
 	$this->{-on_layout}->() if $this->{-on_layout};
-	return $this->SUPER::layout(@args);
+	# Curses::UI leaves curses and starts it again to learn the new size, and
+	# the shell shows through for a moment. Telling curses the size keeps it on.
+	no warnings qw(redefine once);
+	local (*Curses::UI::endwin, *Curses::UI::initscr) = (sub { }, sub { }) if $Curses::UI::initialized;
+	if ($Curses::UI::initialized) {
+		my ($cols, $lines) = Term::ReadKey::GetTerminalSize();
+		Curses::resizeterm($lines, $cols);
+		# Repaint the whole screen next time: some terminals keep what was there,
+		# such as the "too small" message, where curses thinks it drew nothing.
+		Curses::clearok(Curses::curscr(), 1);
+	}
+	my $r = $this->SUPER::layout(@args);
+	$this->{-after_layout}->() if $this->{-after_layout};
+	return $r;
+}
+
+# While the screen is too small, Curses::UI runs no timers and waits for a key
+# or a resize. A missed resize would leave the "too small" message up, so it
+# tries the layout again twice a second until the screen fits.
+sub do_one_event {
+	my ($this, @args) = @_;
+	return $this->SUPER::do_one_event(@args) if !$Curses::UI::screen_too_small;
+	local $this->{-read_timeout} = 0.5;
+	my $r = $this->SUPER::do_one_event(@args);
+	$this->layout if $Curses::UI::screen_too_small;
+	return $r;
 }
 
 # As Curses::UI's, but -on_mouse sees each event first and can keep it, when

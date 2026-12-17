@@ -25,10 +25,10 @@ use Curses::UI;
 use File::Temp;
 use POSIX ();
 use Time::HiRes ();
-use List::Util qw(max min);
+use List::Util qw(max min sum0);
 use Text::Wrap ();
-use App::Tissues::Time qw(ago stamp);
-use App::Tissues::Filter qw(parse format_filter);
+use App::Tissues::Time qw(ago stamp epoch);
+use App::Tissues::Filter qw(parse format_filter filter_type);
 use App::Tissues::UI::Paint;
 use JSON::PP;
 
@@ -56,6 +56,9 @@ Lists
   C                      choose the columns to show, and their order (Shift+Up/Down)
   G                      group the items by a column, under a row for each value
   K                      compact list: the first letters of status, assignees and labels
+  T                      subtasks under their parents; Right and Left open and fold them
+  L                      what happened: the messages tissues showed, with their times
+  d, D                   in the Inbox: mark an entry done, or all
   [ ]                    make the views, list or reading pane smaller or larger
                          (or drag the line between them with the mouse)
   Enter, Space, click     on a group heading: fold or unfold it (Right unfolds, Left folds)
@@ -76,6 +79,8 @@ Items, in the list or opened
   s  status       m  milestone     a  assignees     l  labels
   c  comment      x  close or reopen
   o  open in browser               *  star or unstar
+  M  merge request actions: approve, merge, draft, reviewers
+  J  the pipeline's jobs and logs  w  watch the pipeline, beep when done
   Esc             back to the list (from an opened item or the pane)
 
 Filter syntax
@@ -84,13 +89,19 @@ Filter syntax
   sort:created project:group/name some words to search for
   #2037 group/project#2037 ABC-12 find an item by its number, open or closed.
   jql:"..." passes Jira JQL, or extra GitHub search terms, as they are.
+  type:mr reviewer:me author:me draft:no target:main branch:fix-x state:merged
+  type:pipeline branch:main status:failed author:me   (needs a project)
+
+Jobs and logs
+  Enter  the job's log      R retry the job    p run a manual job   X cancel the job
+  F      retry failed jobs  C cancel pipeline  w watch              o browser
 TEXT
 
 # The keys the footer shows: in the lists, and for an item.
 my @list_keys = ([ Enter => 'open' ], [ Space => 'select' ], [ '/' => 'filter' ], [ n => 'new view' ], [ g => 'go to #' ], [ S => 'sort' ], [ G => 'group' ], [ z => 'fold' ],
 	[ C => 'columns' ], [ K => 'compact' ], [ F4 => 'views' ], [ P => 'pane' ], [ r => 'refresh' ], [ '?' => 'help' ], [ q => 'quit' ]);
 my @item_keys = ([ Esc => 'back' ], [ s => 'status' ], [ m => 'milestone' ], [ a => 'assignees' ], [ l => 'labels' ],
-	[ c => 'comment' ], [ x => 'close/reopen' ], [ o => 'browser' ], [ '*' => 'star' ], [ r => 'refresh' ]);
+	[ c => 'comment' ], [ x => 'close/reopen' ], [ M => 'MR' ], [ J => 'jobs' ], [ w => 'watch' ], [ o => 'browser' ], [ '*' => 'star' ], [ r => 'refresh' ]);
 my %theme = %App::Tissues::UI::Paint::theme;
 
 sub new {
@@ -156,6 +167,8 @@ sub run {
 	$self->{items_lb}->set_binding(sub { $self->toggle_fold or $self->open_item }, @ENTER);
 	$self->{items_lb}->set_binding(sub { $self->toggle_fold or $self->toggle_select }, ' ');
 	$self->{items_lb}->set_binding(sub { $self->select_all }, 'A');
+	$self->{items_lb}->set_binding(sub { $self->inbox_done }, 'd');
+	$self->{items_lb}->set_binding(sub { $self->inbox_done(1) }, 'D');
 	$self->{items_lb}->set_binding(sub { $self->select_none }, $ESC);
 	$self->{items_lb}->onSelectionChange(sub { $self->pane_follow });
 	# Left and Right scroll the items sideways; Left at the left edge goes to the
@@ -175,6 +188,8 @@ sub run {
 	$win->set_binding(sub { $self->filter_form }, '/');
 	$win->set_binding(sub { $self->filter_form(new => 1) }, 'n');
 	$win->set_binding(sub { $self->toggle_compact }, 'K');
+	$win->set_binding(sub { $self->toggle_tree }, 'T');
+	$win->set_binding(sub { $self->show_log_messages }, 'L');
 	$win->set_binding(sub { $self->resize_focused(-1) }, '[');
 	$win->set_binding(sub { $self->resize_focused(1) }, ']');
 	$win->set_binding(sub { $self->go_to }, 'g');
@@ -188,16 +203,24 @@ sub run {
 	$win->set_binding(sub { $self->save_view }, 'v');
 	$win->set_binding(sub { $self->reload }, 'r', "\cR", KEY_F(5));
 	$win->set_binding(sub { $self->show_help }, '?', KEY_F(1));
-	$win->set_binding(sub { exit 0 }, 'q', "\cC");
+	$win->set_binding(sub { $self->stop_job($_) for @{ $self->{jobs} // [] }; exit 0 }, 'q', "\cC");
 
 	$self->build_detail;
+	$self->build_jobs;
+	$self->build_log;
 	$self->bind_viewer($self->{pane_view}, sub { $self->{pane_item} }, sub { $self->{items_lb}->focus }, sub { $self->load_pane });
 	for my $w (@{$self}{qw(views_lb items_lb pane_view)}) {
 		$w->set_binding(sub { $self->next_focus(1) }, "\t");
 		$w->set_binding(sub { $self->next_focus(-1) }, KEY_BTAB);
 	}
 	$cui->{-on_layout} = sub { $self->arrange };
+	# Curses::UI sets the mouse up again on each layout, without motion.
+	$cui->{-after_layout} = sub { $self->report_mouse_motion(1, 1) };
 	$cui->{-on_mouse} = sub { $self->drag(@_) };
+	# Curses::UI checks the size only after it reads a key or times out, and waits
+	# for keys without a timeout when idle. A resize during a redraw would then
+	# show only when a key comes, so each resize wakes it up shortly.
+	$SIG{WINCH} = sub { $self->start_poll };
 	$self->report_mouse_motion(1);
 	$self->arrange;
 	$win->layout;
@@ -214,21 +237,38 @@ sub run {
 	$self->{items_lb}->focus;
 	$cui->draw;
 	$self->load_views;
+	$self->watch_inboxes;
 	$cui->mainloop;
 }
 
 # Item keys work the same in the list and in the opened item.
 sub bind_item_keys {
 	my ($self, $widget, $get) = @_;
+	# Each key, what it does, and the kinds of items it is for.
+	my $all = [qw(issue mr pipeline)];
 	my %keys = (
-		s => sub { $self->change_status(@_) }, m => sub { $self->change_milestone(@_) },
-		a => sub { $self->change_assignees(@_) }, l => sub { $self->change_labels(@_) },
-		c => sub { $self->add_comment(@_) }, x => sub { $self->toggle_state(@_) },
-		o => sub { $self->open_browser(@_) }, '*' => sub { $self->toggle_star(@_) },
+		s => [ sub { $self->change_status(@_) }, ['issue'] ],
+		m => [ sub { $self->change_milestone(@_) }, [qw(issue mr)] ],
+		a => [ sub { $self->change_assignees(@_) }, [qw(issue mr)] ],
+		l => [ sub { $self->change_labels(@_) }, [qw(issue mr)] ],
+		c => [ sub { $self->add_comment(@_) }, [qw(issue mr)] ],
+		x => [ sub { $self->toggle_state(@_) }, [qw(issue mr)] ],
+		M => [ sub { $self->mr_actions(@_) }, ['mr'] ],
+		J => [ sub { $self->open_jobs($_[0]) }, [qw(mr pipeline)] ],
+		w => [ sub { $self->watch($_[0]) }, [qw(mr pipeline)] ],
+		o => [ sub { $self->open_browser(@_) }, $all ],
+		'*' => [ sub { $self->toggle_star(@_) }, $all ],
 	);
+	my %name = (issue => 'issues', mr => 'merge requests', pipeline => 'pipelines');
 	for my $key (keys %keys) {
-		my $act = $keys{$key};
-		$widget->set_binding(sub { my @items = $get->() or return; $self->guard(sub { $act->(@items) }) }, $key);
+		my ($act, $kinds) = @{ $keys{$key} };
+		my %for = map { $_ => 1 } @$kinds;
+		$widget->set_binding(sub {
+			my @items = $get->() or return;
+			my @fit = grep { $for{ $_->{kind} // 'issue' } } @items;
+			return $self->message("$key is for " . join(' and ', map { $name{$_} } @$kinds) . '.') if !@fit;
+			$self->guard(sub { $act->(@fit) });
+		}, $key);
 	}
 }
 
@@ -256,10 +296,12 @@ sub refocus {
 sub footer_keys {
 	my ($self, $keys) = @_;
 	$self->{footer_keys} = $keys if $keys;
-	my $hints = sub { map { ([ " $_->[0]", $theme{accent}, 'bold' ], [ " $_->[1] ", $theme{dim} ]) } @_ };
-	$self->set_line($self->{footer}, $hints->(@{ $self->{footer_keys} // \@list_keys }));
-	$self->set_line($self->{detail_footer}, $hints->(@item_keys)) if $self->{detail_footer};
+	$self->set_line($self->{footer}, $self->key_hints(@{ $self->{footer_keys} // \@list_keys }));
+	$self->set_line($self->{detail_footer}, $self->key_hints(@item_keys)) if $self->{detail_footer};
 }
+
+# Keys and what they do, as parts for a footer.
+sub key_hints { my ($self, @keys) = @_; map { ([ " $_->[0]", $theme{accent}, 'bold' ], [ " $_->[1] ", $theme{dim} ]) } @keys }
 
 # Sets a App::Tissues::UI::Line to parts: [text, colour, attribute...].
 sub set_line {
@@ -272,8 +314,13 @@ sub set_line {
 # Shows a message in the footer for a few seconds; then the keys come back.
 sub message {
 	my ($self, $text) = @_;
+	my $log = $self->{log} //= [];
+	if (defined $text && $text ne '' && (!@$log || $text ne $log->[-1][1])) {
+		push @{ $self->{log} }, [ time, $text ];
+		shift @{ $self->{log} } while @{ $self->{log} } > 1000;
+	}
 	# On the line above the footer, so the keys stay in sight.
-	for my $rule (grep { $_ } @{$self}{qw(rule_bottom rule_detail)}) {
+	for my $rule (grep { $_ } @{$self}{qw(rule_bottom rule_detail rule_jobs rule_log)}) {
 		$rule->{-text} = $text;
 		$rule->intellidraw;
 	}
@@ -343,12 +390,134 @@ sub remote_view_rows {
 	return @rows;
 }
 
+# Views every GitLab and GitHub tracker has: what waits for your review, and
+# your own open merge or pull requests.
+sub my_work_rows {
+	my ($self) = @_;
+	my @trackers = @{ $self->{tracker_names} };
+	my @rows;
+	for my $t (@trackers) {
+		my $b = $self->{trackers}{$t};
+		my $on = @trackers > 1 ? " · $t" : '';
+		my $view = sub { my ($name, $filter, @more) = @_;
+			{ kind => 'builtin', view => { name => $name, tracker => $t, filter => $filter }, label => "builtin:$t:$name",
+				parts => [ [ $name ], @more, $on ? [ $on, $theme{dim} ] : () ] } };
+		my $count = $self->{inbox_count}{$t};
+		push @rows, $view->('Inbox', 'type:inbox', $count ? [ " · $count", 'yellow', 'bold' ] : ()) if $b->can('inbox');
+		next if !$b->isa('App::Tissues::Backend::GitLab') && !$b->isa('App::Tissues::Backend::GitHub');
+		my $mrs = $b->isa('App::Tissues::Backend::GitHub') ? 'pull requests' : 'merge requests';
+		push @rows, $view->('To review', 'type:mr reviewer:me'), $view->("My $mrs", 'type:mr author:me');
+	}
+	return @rows ? ({ text => '' }, { $self->section('My work') }, @rows) : ();
+}
+
+## Inbox
+
+# What waits in a tracker's inbox, as items: each the issue, merge request or
+# pipeline an entry is about, with the entry in {inbox}. Entries marked done
+# here are left out. Runs in the background.
+sub inbox_items {
+	my ($self, $t) = @_;
+	my $hidden = ($self->{store}->get('inbox_hidden') // {})->{$t} // {};
+	return [ map { $self->inbox_item($t, $_) } grep { !$hidden->{ $_->{id} } } @{ $self->backend($t)->inbox } ];
+}
+
+sub inbox_item {
+	my ($self, $t, $e) = @_;
+	return { %{ $e->{target} }, tracker => $t, inbox => $e, author => $e->{author}, updated => $e->{created} };
+}
+
+# Marks the chosen inbox entries done, or all with $all, on the tracker when
+# it can, and here in any case.
+sub inbox_done {
+	my ($self, $all) = @_;
+	return $self->message('d and D are for the Inbox, under My work.') if $self->list_type ne 'inbox';
+	my $t = $self->{cur}{tracker};
+	my @items = $all ? @{ $self->{items} } : grep { $_->{inbox} } $self->targets;
+	return if !@items;
+	if ($all) {
+		$self->dialog(-title => 'Inbox', -message => 'Mark all ' . @items . ' entries in the inbox done?', -buttons => [ 'yes', 'no' ]) or return;
+	}
+	my $b = $self->backend($t);
+	my @entries = map { $_->{inbox} } @items;
+	$self->background(sub { $all ? $b->mark_all_done : $b->mark_done($_) for $all ? 1 : @entries; $_[0]->({ ok => 1 }) }, sub {
+		my ($m) = @_;
+		return $self->message("Inbox: $m->{error}") if $m->{error};
+		my $hidden = $self->{store}->get('inbox_hidden') // {};
+		$hidden->{$t}{ $_->{id} } = time for @entries;
+		$self->{store}->set(inbox_hidden => $hidden);
+		my %gone = map { $_->{id} => 1 } @entries;
+		$self->{items} = [ grep { !$_->{inbox} || !$gone{ $_->{inbox}{id} } } @{ $self->{items} } ];
+		$self->{selected} = {};
+		$self->{inbox_count}{$t} = scalar @{ $self->{items} };
+		$self->show_items(keep => 1);
+		$self->show_views;
+		$self->message(@entries == 1 ? 'Done.' : @entries . ' entries done.');
+	});
+}
+
+# Checks the inboxes in the background, for the counts in the sidebar and a
+# desktop notification for each new entry, and again every 5 minutes. An
+# alarm starts the next check, so tissues sleeps in between.
+sub watch_inboxes {
+	my ($self) = @_;
+	my @trackers = grep { $self->{trackers}{$_}->can('inbox') } @{ $self->{tracker_names} } or return;
+	$SIG{ALRM} = sub { $self->watch_inboxes };
+	$self->background(sub {
+		my ($send) = @_;
+		for my $t (@trackers) {
+			my $items = eval { $self->inbox_items($t) };
+			$send->({ tracker => $t, entries => [ map { $_->{inbox} } @$items ], targets => [ map { { ref => $_->{ref}, title => $_->{title} } } @$items ] }) if $items;
+		}
+	}, sub {
+		my ($m) = @_;
+		return if !$m->{tracker};
+		my $t = $m->{tracker};
+		my @e = @{ $m->{entries} };
+		my $first = !$self->{inbox_seen}{$t};
+		my $seen = $self->{inbox_seen}{$t} //= {};
+		my @new = grep { !$seen->{ $e[$_]{id} } } 0 .. $#e;
+		$seen->{ $_->{id} } = 1 for @e;
+		$self->{inbox_count}{$t} = @e;
+		$self->show_views;
+		return if $first || !@new;
+		for my $i (@new[ 0 .. ($#new < 2 ? $#new : 2) ]) {
+			my ($e, $x) = ($e[$i], $m->{targets}[$i]);
+			my $what = join ' ', grep { defined } $e->{author}, $e->{action};
+			$self->message("Inbox: $what on $x->{ref} $x->{title}");
+			$self->notify("$what on $x->{ref}", $x->{title} . (defined $e->{body} && $e->{body} ne '' ? "\n\n" . substr($e->{body}, 0, 200) : ''));
+		}
+	}, sub { alarm 300 });
+}
+
+# A desktop notification, when notify-send is there and the config doesn't
+# say desktop_notifications: no.
+sub notify {
+	my ($self, $title, $body) = @_;
+	return if ($self->{store}->config->{desktop_notifications} // 'yes') =~ /^(?:no|off|false|0)$/i;
+	$self->{notify_send} //= (grep { -x "$_/notify-send" } split /:/, $ENV{PATH} // '') ? 1 : 0;
+	return if !$self->{notify_send};
+	$self->background(sub { system 'notify-send', '-a', 'tissues', $title, $body // '' });
+}
+
+## Log
+
+# The messages shown at the bottom, newest first, with their times.
+sub show_log_messages {
+	my ($self) = @_;
+	my @log = reverse @{ $self->{log} // [] };
+	$self->dialog(-title => 'What happened', -message => @log
+		? join("\n", map { POSIX::strftime('%H:%M:%S', localtime $_->[0]) . "  $_->[1]" } @log)
+		: 'Nothing yet. Messages from tissues and its trackers show here.');
+}
+
 sub show_views {
 	my ($self) = @_;
 	my @rows = ({ $self->section('Views') });
 	push @rows, map { { kind => 'local', view => $_, label => "local:$_->{name}", parts => [ [ $_->{name} ] ] } }
 		$self->{store}->views;
 	push @rows, { kind => 'starred', label => 'starred', parts => [ [ '*', 'yellow', 'bold' ], [ ' Starred' ], [ ' · ' . scalar($self->{store}->stars), $theme{dim} ] ] };
+	push @rows, $self->my_work_rows;
 	push @rows, @{ $self->{remote_rows} // [] } if $self->{show_remote};
 	$self->{vrows} = \@rows;
 	$self->mark_view;
@@ -388,7 +557,7 @@ sub open_view {
 	my %cur = (row => $row);
 	$self->{selected} = {};
 	$self->stop_job($self->{filter_job});
-	if ($row->{kind} eq 'local') {
+	if ($row->{kind} eq 'local' || $row->{kind} eq 'builtin') {
 		%cur = (%cur, title => $row->{view}{name}, tracker => $row->{view}{tracker}, filter => parse($row->{view}{filter}));
 	} elsif ($row->{kind} eq 'remote') {
 		%cur = (%cur, title => $row->{view}{name}, tracker => $row->{tracker});
@@ -461,8 +630,6 @@ sub reload {
 	$self->start_loading;
 }
 
-# Searches in a child process, which sends each page back as a line of JSON,
-# so the list fills in as pages come and keys work meanwhile.
 # Lists load in a child process, which sends each page back as it comes, so
 # the list fills in and keys work meanwhile.
 sub start_loading {
@@ -471,7 +638,14 @@ sub start_loading {
 	my $backend = $self->backend($l->{tracker});
 	my $filter = $self->{cur}{filter};
 	$l->{job} = $self->background(
-		sub { my $send = shift; $backend->search($filter, sub { $send->({ page => shift }) }) },
+		sub {
+			my $send = shift;
+			my $paged;
+			my $items = filter_type($filter) eq 'inbox' ? $self->inbox_items($l->{tracker})
+				: $backend->search($filter, sub { $paged = 1; $send->({ page => shift }) });
+			# A search that gives no pages, such as one by number, sends all at the end.
+			$send->({ page => $items }) if !$paged && $items && @$items;
+		},
 		sub {
 			my $msg = shift;
 			$l->{error} = $msg->{error} =~ s/\s+$//r if $msg->{error};
@@ -564,13 +738,15 @@ sub start_poll {
 
 sub poll {
 	my ($self) = @_;
-	for my $job (@{ $self->{jobs} }) {
+	# Copies of the job list: a callback can stop jobs and change the list.
+	for my $job (my @jobs = @{ $self->{jobs} }) {
+		next if !$job->{fh};
 		my $n;
 		while ($n = sysread $job->{fh}, my $chunk, 1 << 16) { $job->{buf} .= $chunk }
 		$job->{on_msg}->($self->{json}->decode($1)) while $job->{buf} =~ s/^(.*)\n//;
 		$job->{ended} = 1 if defined $n && $n == 0;
 	}
-	for my $job (grep { $_->{ended} } @{ $self->{jobs} }) {
+	for my $job (my @ended = grep { $_->{ended} && $_->{fh} } @{ $self->{jobs} }) {
 		$self->{jobs} = [ grep { $_ != $job } @{ $self->{jobs} } ];
 		close delete $job->{fh};
 		waitpid $job->{pid}, 0;
@@ -582,7 +758,14 @@ sub poll {
 		delete $self->{pane_due};
 		$self->load_pane;
 	}
-	$self->{cui}->delete_timer('poll') if !@{ $self->{jobs} } && !$self->{loading} && !$self->{pane_due} && !$self->{message_until};
+	if ($self->{log_due} && Time::HiRes::time() >= $self->{log_due}) {
+		delete $self->{log_due};
+		$self->load_log;
+	}
+	my $busy = grep { !$_->{slow} } @{ $self->{jobs} };
+	return $self->{cui}->delete_timer('poll') if !$busy && !@{ $self->{jobs} } && !$self->{loading} && !$self->{pane_due} && !$self->{message_until} && !$self->{log_due};
+	# Watching a pipeline is slow work: once a second is enough.
+	$self->{cui}{-read_timeout} = $busy || $self->{loading} || $self->{pane_due} ? 0.1 : 1;
 }
 
 sub show_items {
@@ -590,11 +773,18 @@ sub show_items {
 	my $active = $o{keep} && $self->current_item;
 	my $cur = $self->{cur};
 	my @items = @{ $self->{items} };
+	# A subtask may know how many of its parent's subtasks are done when the
+	# parent doesn't.
+	my %at = map { family_key($_) => $_ } @items;
+	for (grep { $_->{parent} && $_->{parent}{subtasks} } @items) {
+		my $p = $at{ family_key($_->{parent}) } or next;
+		$p->{subtasks} //= $_->{parent}{subtasks};
+	}
 	my %projects = map { ($_->{project} // '') => 1 } @items;
 	$self->{many_projects} = keys %projects > 1;
 	my @rows = $self->item_rows(@items);
 	$self->layout_columns(\@items);
-	%$_ = (%$_, $self->item_row($_->{item})) for grep { $_->{item} } @rows;
+	%$_ = (%$_, $self->item_row($_->{item}, $_)) for grep { $_->{item} } @rows;
 	$self->{rows} = \@rows;
 	# Refreshing keeps the same item highlighted.
 	my $key = $active && $self->{store}->star_key($active);
@@ -620,7 +810,9 @@ sub show_header {
 		[ $cur->{title}, 'default', 'bold' ], $cur->{changed} ? [ ' (changed)', $theme{dim} ] : (),
 		[ '   ' . join(' · ', $cur->{tracker} ? "$cur->{tracker}: " . ($self->{filter_job} ? 'loading the view...' : $filter || 'all open items') : 'items you starred',
 			scalar(@items) . ' items', $when || ()), $theme{dim} ],
-		$sel ? [ " · $sel selected", 'green', 'bold' ] : ());
+		$sel ? [ " · $sel selected", 'green', 'bold' ] : (),
+		%{ $self->{watches} // {} } ? [ ' · watching ' . keys(%{ $self->{watches} }), 'cyan' ] : (),
+		do { my $n = sum0(values %{ $self->{inbox_count} // {} }); $n ? [ " · $n in the Inbox", 'yellow' ] : () });
 }
 
 # Builds a row from parts: [text, colour, attribute...].
@@ -642,8 +834,28 @@ my %status_colour = (
 	wip => 'yellow', 'in progress' => 'yellow',
 	'ready for dev' => 'blue', 'next up' => 'blue', 'to do' => 'blue',
 	new => 'white', prioritized => 'magenta', 'on hold' => 'red', backlog => 'grey',
-	open => 'green', closed => 'magenta', "won't do" => 'grey', duplicate => 'grey',
+	open => 'green', opened => 'green', closed => 'magenta', "won't do" => 'grey', duplicate => 'grey',
+	# Merge requests and pipelines.
+	draft => 'grey', success => 'green', failed => 'red', running => 'blue', pending => 'yellow',
+	canceled => 'grey', skipped => 'grey', manual => 'cyan', created => 'grey',
 );
+
+# A pipeline or job status as a sign: ✓ passed, ✗ failed, ● running, and so on.
+my %pipeline_sign = (success => '✓', failed => '✗', running => '●', pending => '○', created => '○',
+	canceled => '⊘', skipped => '»', manual => '▶');
+sub pipeline_sign { my ($status) = @_; $pipeline_sign{ lc($status // '') } // '?' }
+
+# A pipeline's status as "✓ success", for a list.
+sub pipeline_text { my ($status) = @_; defined $status && $status ne '' ? pipeline_sign($status) . " $status" : '' }
+
+# How long something took: 45s, 3m 20s, 1h 5m.
+sub duration {
+	my ($s) = @_;
+	return '' if !defined $s || $s eq '';
+	$s = int $s;
+	return $s < 60 ? "${s}s" : $s < 3600 ? sprintf('%dm %02ds', $s / 60, $s % 60) : sprintf('%dh %02dm', $s / 3600, $s % 3600 / 60);
+}
+
 
 sub status_colour {
 	my ($self, $status) = @_;
@@ -663,33 +875,103 @@ my @columns = (
 	} },
 	{ id => 'status', name => 'Status', max => 14, value => sub { $_[1]{status} }, short => 'ST', compact => sub { short($_[1]{status}) },
 		colour => sub { $_[0]->status_colour($_[1]{status}) }, group => 1 },
-	{ id => 'assignee', name => 'Assignee', max => 18, empty => "none", value => sub { join ', ', @{ $_[1]{assignees} // [] } }, colour => 'cyan', group => 1,
+	{ id => 'assignee', types => [ 'issue', 'mr' ], name => 'Assignee', max => 18, empty => "none", value => sub { join ', ', @{ $_[1]{assignees} // [] } }, colour => 'cyan', group => 1,
 		short => 'AS', compact => sub { join ' ', map { short($_) } @{ $_[1]{assignees} // [] } } },
-	{ id => 'milestone', name => 'Milestone', max => 24, value => sub { $_[1]{milestone} }, colour => 'magenta', group => 1 },
-	{ id => 'labels', name => 'Labels', max => 30, value => sub { join ', ', @{ $_[1]{labels} // [] } }, colour => 'blue',
+	{ id => 'milestone', types => [ 'issue', 'mr' ], name => 'Milestone', max => 24, value => sub { $_[1]{milestone} }, colour => 'magenta', group => 1 },
+	{ id => 'labels', types => [ 'issue', 'mr' ], name => 'Labels', max => 30, value => sub { join ', ', @{ $_[1]{labels} // [] } }, colour => 'blue',
 		short => 'LB', compact => sub { join ' ', map { short($_) } @{ $_[1]{labels} // [] } },
 		pieces => sub { $_[0]->label_pieces($_[1]) } },
 	{ id => 'updated', name => 'Updated', max => 12, value => sub { ago($_[1]{updated}) }, short => 'UPD', compact => sub { ago($_[1]{updated}, undef, 1) }, colour => $theme{dim} },
 	{ id => 'project', name => 'Project', max => 30, value => sub { $_[1]{project} }, group => 1 },
-	{ id => 'state', name => 'State', max => 6, value => sub { $_[1]{state} }, group => 1,
+	# Merge requests and pipelines.
+	{ id => 'ci', types => [ 'mr', 'pipeline' ], name => 'Pipeline', label => 'CI', max => 11, group => 1,
+		value => sub { pipeline_text($_[0]->ci_status($_[1])) }, short => 'CI', compact => sub { my $st = $_[0]->ci_status($_[1]); defined $st ? pipeline_sign($st) : '' },
+		colour => sub { $_[0]->status_colour($_[0]->ci_status($_[1])) } },
+	{ id => 'author', types => [ 'mr', 'pipeline', 'inbox' ], name => 'Author', max => 18, value => sub { $_[1]{author} }, colour => 'cyan', group => 1,
+		short => 'BY', compact => sub { short($_[1]{author}) } },
+	{ id => 'reviewers', types => [ 'mr' ], name => 'Reviewers', max => 24, empty => 'none', value => sub { join ', ', @{ $_[1]{reviewers} // [] } }, colour => 'cyan', group => 1,
+		short => 'RV', compact => sub { join ' ', map { short($_) } @{ $_[1]{reviewers} // [] } } },
+	{ id => 'approval', types => [ 'mr' ], name => 'Approval', max => 12, group => 1,
+		value => sub { my $i = $_[1]; $i->{approved} ? 'approved' : $i->{approvals_left} ? "$i->{approvals_left} needed" : '' },
+		short => 'OK', compact => sub { $_[1]{approved} ? '✓' : $_[1]{approvals_left} ? $_[1]{approvals_left} : '' },
+		colour => sub { $_[1]{approved} ? 'green' : 'yellow' } },
+	{ id => 'branch', types => [ 'mr', 'pipeline' ], name => 'Branch', max => 30, value => sub { $_[1]{branch} }, colour => 'magenta', group => 1 },
+	{ id => 'target', types => [ 'mr' ], name => 'Target', max => 20, value => sub { $_[1]{target} }, colour => 'magenta', group => 1 },
+	{ id => 'duration', types => [ 'pipeline' ], name => 'Duration', max => 9, value => sub { duration($_[1]{duration}) }, colour => $theme{dim} },
+	{ id => 'state', types => [ 'issue', 'mr' ], name => 'State', max => 6, value => sub { $_[1]{state} }, group => 1,
 		colour => sub { ($_[1]{state} // '') eq 'closed' ? 'red' : 'green' } },
+	{ id => 'action', types => [ 'inbox' ], name => 'What', max => 26, group => 1,
+		value => sub { ($_[1]{inbox}{unread} ? '● ' : '') . ($_[1]{inbox}{action} // '') },
+		colour => sub { $_[1]{inbox}{unread} ? 'yellow' : 'default' } },
+	{ id => 'subtasks', types => [ 'issue' ], name => 'Subtasks', max => 8, short => 'Sub',
+		value => sub { my $c = subtask_count($_[1]) or return ''; "$c->{done}/$c->{total}" },
+		colour => sub { my $c = subtask_count($_[1]); $c && $c->{done} == $c->{total} ? 'green' : $theme{dim} } },
 	{ id => 'title', name => 'Title', max => 60, value => sub { $_[1]{title} } },
 );
 my %column = map { $_->{id} => $_ } @columns;
-my @default_columns = qw(number status assignee);
+
+# How many of an item's subtasks are done, from the list's count or the
+# detail's list; undef if it has none, or we don't know.
+sub subtask_count {
+	my ($i) = @_;
+	my $s = $i->{subtasks} or return;
+	return $s if ref $s eq 'HASH';
+	return @$s ? { done => scalar(grep { ($_->{state} // '') eq 'closed' } @$s), total => scalar @$s } : undef;
+}
+
+# The columns for the list's type of items. types limits a column to some types.
+sub list_columns {
+	my ($self, $type) = @_;
+	$type //= $self->list_type;
+	return grep { !$_->{types} || grep { $_ eq $type } @{ $_->{types} } } @columns;
+}
+# The columns shown at first, for each type of item.
+my %default_columns = (issue => [qw(number status assignee)], mr => [qw(number status ci author reviewers approval updated)],
+	pipeline => [qw(number status branch author duration updated)], inbox => [qw(number action author updated)]);
+# The grouping at first.
+my %default_group = (issue => 'milestone', mr => '', pipeline => '', inbox => '');
+# The order at first: issues by status, the newest pipelines and merge requests first.
+my %default_order = (mr => { column => 'updated', desc => 1 }, pipeline => { column => 'number', desc => 1 }, inbox => { column => 'updated', desc => 1 });
+# Settings kept apart for each type of item, as their columns differ.
+my %typed = map { $_ => 1 } qw(column_order columns group order);
 
 sub value { my ($self, $id, $item) = @_; $column{$id}{value}->($self, $item) // '' }
+
+# The type of items the list shows: issue, mr or pipeline.
+sub list_type { my ($self) = @_; filter_type($self->{cur} && $self->{cur}{filter}) }
+
+# A setting's name for the list's type: columns of merge requests are kept
+# apart from those of issues. Issues use the plain names.
+sub typed_key {
+	my ($self, $key) = @_;
+	my $type = $self->list_type;
+	return $typed{$key} && $type ne 'issue' ? "$key:$type" : $key;
+}
+
+# The order chosen with S, or the type's own.
+sub sort_order { my ($self) = @_; $self->display('order') // $default_order{ $self->list_type } }
+
+# The column the list is grouped by, or '' for none.
+sub group_by { my ($self) = @_; $self->display('group') // $default_group{ $self->list_type } }
+
+# The pipeline status an item shows: a pipeline's own, a merge request's latest.
+sub ci_status {
+	my ($self, $i) = @_;
+	return ($i->{kind} // '') eq 'pipeline' ? $i->{status} : $i->{pipeline} ? $i->{pipeline}{status} : undef;
+}
 
 # Sort, grouping and columns are kept for each view: what was chosen in the
 # open view, or else what was chosen last anywhere.
 sub display {
 	my ($self, $key) = @_;
+	$key = $self->typed_key($key);
 	my $view = $self->{cur} && $self->{cur}{row} && ($self->{store}->get('view_display') // {})->{ $self->{cur}{row}{label} };
 	return $view && exists $view->{$key} ? $view->{$key} : $self->{store}->get($key);
 }
 
 sub set_display {
 	my ($self, $key, $value) = @_;
+	$key = $self->typed_key($key);
 	if (my $row = $self->{cur} && $self->{cur}{row}) {
 		my $all = $self->{store}->get('view_display') // {};
 		$all->{ $row->{label} }{$key} = $value;
@@ -707,10 +989,12 @@ sub wheel_down { Curses->can('BUTTON5_PRESSED') ? Curses::BUTTON5_PRESSED() : 2 
 sub shown_columns {
 	my ($self) = @_;
 	my $ids = $self->display('column_order') // do {
-		my %on = map { $_ => 1 } @{ $self->display('columns') // \@default_columns };
-		[ map { $_->{id} } grep { $on{ $_->{id} } } @columns ];
+		my $on = $self->display('columns');
+		my %on = map { $_ => 1 } @{ $on // [] };
+		$on ? [ map { $_->{id} } grep { $on{ $_->{id} } } $self->list_columns ] : $default_columns{ $self->list_type };
 	};
-	my @ids = grep { $column{$_} } @$ids;
+	my %fits = map { $_->{id} => 1 } $self->list_columns;
+	my @ids = grep { $fits{$_} } @$ids;
 	push @ids, 'title' if !grep { $_ eq 'title' } @ids;
 	return map { $column{$_} } @ids;
 }
@@ -721,7 +1005,7 @@ sub layout_columns {
 	my ($x, @layout) = (4);
 	my @shown = $self->shown_columns;
 	# The sorted column has room for its arrow too.
-	my $sorted = ($self->display('order') // {})->{column} // '';
+	my $sorted = ($self->sort_order // {})->{column} // '';
 	my $name_width = sub { length($self->column_name($_[0])) + ($_[0]{id} eq $sorted ? 2 : 0) };
 	for my $i (0 .. $#shown) {
 		my $c = $shown[$i];
@@ -762,6 +1046,8 @@ sub compare {
 	return $column eq 'status' ? $rank->($x) <=> $rank->($y) || $text->($x->{status} // '', $y->{status} // '')
 		: $column eq 'number' ? $text->($x->{project} // '', $y->{project} // '') || $number->($x) <=> $number->($y)
 		: $column eq 'updated' ? ($x->{updated} // '') cmp ($y->{updated} // '')
+		: $column eq 'subtasks' ? do { my ($p, $q) = map { subtask_count($_) } $x, $y;
+			!$p <=> !$q || ($p ? $p->{done} / $p->{total} : 0) <=> ($q ? $q->{done} / $q->{total} : 0) || ($p ? $p->{total} : 0) <=> ($q ? $q->{total} : 0) }
 		: $text->($self->value($column, $x), $self->value($column, $y));
 }
 
@@ -769,8 +1055,8 @@ sub compare {
 # or as the tracker sorted them when the filter has a sort:.
 sub sorted {
 	my ($self, @items) = @_;
-	my $order = $self->display('order');
-	return @items if !$order && $self->{cur}{filter} && $self->{cur}{filter}{sort};
+	my $order = $self->sort_order;
+	return @items if !$self->display('order') && $self->{cur}{filter} && $self->{cur}{filter}{sort};
 	my $by = $order ? $order->{column} : 'status';
 	my @sorted = sort { $self->compare($by, $a, $b) || $self->compare('number', $a, $b) } @items;
 	return $order && $order->{desc} ? reverse @sorted : @sorted;
@@ -782,7 +1068,7 @@ sub sorted {
 sub fold_key {
 	my ($self) = @_;
 	my $cur = $self->{cur} or return '';
-	return join "\0", $cur->{row} ? $cur->{row}{label} : $cur->{tracker} // '', $self->display('group') // 'milestone',
+	return join "\0", $cur->{row} ? $cur->{row}{label} : $cur->{tracker} // '', $self->group_by,
 		$cur->{changed} && $cur->{filter} ? format_filter($cur->{filter}) : '';
 }
 
@@ -807,6 +1093,20 @@ sub set_folded {
 sub toggle_fold {
 	my ($self, $fold) = @_;
 	my $row = $self->{rows}[ $self->{items_lb}->get_active_id // -1 ];
+	if ($row && $row->{item} && defined $row->{depth}) {
+		my $key = family_key($row->{item});
+		if ($row->{kids} && !$row->{open} == !$fold) {
+			$self->{unfolded}{$key} = !$fold;
+			$self->show_items(keep => 1);
+			return 1;
+		}
+		# Left on a subtask goes to its parent.
+		if ($fold && $row->{depth}) {
+			my $p = family_key($row->{item}{parent});
+			my ($at) = grep { $self->{rows}[$_]{item} && family_key($self->{rows}[$_]{item}) eq $p } 0 .. $#{ $self->{rows} };
+			if (defined $at) { $self->{items_lb}{-ypos} = $at; $self->{items_lb}->intellidraw; return 1 }
+		}
+	}
 	return if !$row || !defined $row->{group};
 	my %folded = map { $_ => 1 } $self->folded;
 	my $now = !$folded{ $row->{group} };
@@ -829,7 +1129,7 @@ sub fold_all {
 # The group an item is in, or undef if the items are not grouped.
 sub group_of {
 	my ($self, $item) = @_;
-	my $group = $self->display('group') // 'milestone';
+	my $group = $self->group_by;
 	return $group && $item ? $self->value($group, $item) : undef;
 }
 
@@ -845,13 +1145,65 @@ sub reveal {
 	$self->{items_lb}->intellidraw;
 }
 
+# An item's key as a parent: its project and reference.
+sub family_key { my ($i) = @_; ($i->{project} // '') . ($i->{ref} // '') }
+
+# Whether the tree of subtasks is on (T), for a list of issues.
+sub tree_on { my ($self) = @_; $self->display('tree') && $self->list_type eq 'issue' }
+
+# Whether $i's parent is one of @$all.
+sub has_parent_in {
+	my ($self, $i, $all) = @_;
+	my $p = $i->{parent} or return;
+	my $k = family_key($p);
+	return grep { family_key($_) eq $k && $_ != $i } @$all;
+}
+
+# Rows for @items, with subtasks under their parents when the tree is on (T)
+# and the parent is among @$all, the whole list. Parents start folded.
+sub nest {
+	my ($self, $all, @items) = @_;
+	return map { { item => $_ } } @items if !$self->tree_on;
+	my %at = map { family_key($_) => $_ } @$all;
+	my (%kids, @top);
+	for my $i (@$all) {
+		my $p = $i->{parent} && family_key($i->{parent});
+		push @{ $kids{$p} }, $i if $p && $at{$p} && $at{$p} != $i;
+	}
+	for my $i (@items) {
+		my $p = $i->{parent} && family_key($i->{parent});
+		push @top, $i if !($p && $at{$p} && $at{$p} != $i);
+	}
+	my $walk;
+	$walk = sub {
+		my ($i, $depth) = @_;
+		my @kids = @{ $kids{ family_key($i) } // [] };
+		my $open = @kids && $self->{unfolded}{ family_key($i) };
+		return ({ item => $i, depth => $depth, kids => scalar @kids, open => $open }, $open ? map { $walk->($_, $depth + 1) } @kids : ());
+	};
+	my @rows = map { $walk->($_, 0) } @top;
+	undef $walk;
+	return @rows;
+}
+
+# Turns the list's tree of subtasks on or off.
+sub toggle_tree {
+	my ($self) = @_;
+	return $self->message('Only issues have subtasks.') if $self->list_type ne 'issue';
+	$self->set_display(tree => !$self->display('tree'));
+	$self->show_items(keep => 1);
+	$self->message($self->display('tree') ? 'Subtasks under their parents: Right or Left opens or folds a parent. T again for a flat list.' : 'A flat list, subtasks and all.');
+}
+
 sub item_rows {
 	my ($self, @items) = @_;
 	my @sorted = $self->sorted(@items);
-	my $group = $self->display('group') // 'milestone';
-	return map { { item => $_ } } @sorted if !$group;
+	my $group = $self->group_by;
+	return $self->nest(\@sorted, @sorted) if !$group;
+	# In the tree, subtasks go with their parent, whatever their own group.
+	my %under = $self->tree_on ? map { family_key($_) => 1 } grep { $self->has_parent_in($_, \@sorted) } @sorted : ();
 	my (%in, @values);
-	for (@sorted) {
+	for (grep { !$under{ family_key($_) } } @sorted) {
 		my $v = $self->value($group, $_);
 		push @values, $v if !$in{$v};
 		push @{ $in{$v} }, $_;
@@ -862,7 +1214,7 @@ sub item_rows {
 		# The text says it all, for screen readers: the name, the count, and whether it is folded.
 		({ group => $_, $self->parts([ ($fold ? ' ▸ ' : ' ▾ ') . ($_ eq '' ? 'No ' . lc $column{$group}{name} : $_), $theme{heading}, 'bold' ],
 			[ ' · ' . @$list . (@$list == 1 ? ' item' : ' items') . ($fold ? ', folded' : ''), $theme{dim} ]) },
-			$fold ? () : map { { item => $_ } } @$list);
+			$fold ? () : $self->nest(\@sorted, @$list));
 	} sort 
 { $self->compare($group, $in{$a}[0], $in{$b}[0]) } @values;
 }
@@ -870,7 +1222,7 @@ sub item_rows {
 # The names above the item columns; the sorted one has an arrow.
 sub column_header {
 	my ($self) = @_;
-	my $order = $self->display('order') // {};
+	my $order = $self->sort_order // {};
 	my ($text, @spans) = ('    ');
 	for my $c (@{ $self->{layout} // [] }) {
 		my $on = ($order->{column} // '') eq $c->{id};
@@ -888,7 +1240,7 @@ sub column_header {
 # No column: status, then number.
 sub set_order {
 	my ($self, $column) = @_;
-	my $order = $self->display('order');
+	my $order = $self->sort_order;
 	$order = !$column ? undef
 		: $order && $order->{column} eq $column ? { column => $column, desc => !$order->{desc} }
 		: { column => $column, desc => $column eq 'updated' };
@@ -899,17 +1251,17 @@ sub set_order {
 # Picks a column to sort by, or the default order, which comes last so that
 # typing a column's name finds the column. $again notes the current column.
 sub pick_order {
-	my ($self, $order, $again) = @_;
+	my ($self, $order, $again, $type) = @_;
 	my $default = 'Status, then number';
 	return $self->pick(title => 'Sort items by', current => [ $order ? $column{ $order->{column} }{name} : $default ],
 		options => [ (map { +{ id => $_->{id}, name => $_->{name},
-				full => $again && $order && $order->{column} eq $_->{id} ? $again : '' } } @columns),
+				full => $again && $order && $order->{column} eq $_->{id} ? $again : '' } } $self->list_columns($type)),
 			{ id => '', name => $default, full => 'the default' } ]);
 }
 
 sub choose_order {
 	my ($self) = @_;
-	my $order = $self->display('order');
+	my $order = $self->sort_order;
 	my $pick = $self->pick_order($order, 'again to reverse') or return;
 	$self->set_order($pick->{id});
 }
@@ -921,17 +1273,17 @@ sub choose_columns {
 	my %shown = map { $_->{id} => 1 } @shown;
 	my $picks = $self->pick(title => 'Columns to show (Title always shows)', multi => 1, reorder => 1,
 		current => [ map { $_->{name} } @shown ],
-		options => [ map { +{ id => $_->{id}, name => $_->{name} } } @shown, grep { !$shown{ $_->{id} } } @columns ]) or return;
+		options => [ map { +{ id => $_->{id}, name => $_->{name} } } @shown, grep { !$shown{ $_->{id} } } $self->list_columns ]) or return;
 	$self->set_display(column_order => [ map { $_->{id} } @$picks ]);
 	$self->show_items(keep => 1);
 }
 
 sub choose_group {
 	my ($self) = @_;
-	my $group = $self->display('group') // 'milestone';
+	my $group = $self->group_by;
 	my $pick = $self->pick(title => 'Group items by',
 		current => [ $group ? $column{$group}{name} : 'Nothing' ],
-		options => [ { id => '', name => 'Nothing', full => 'one list' }, map { +{ id => $_->{id}, name => $_->{name} } } grep { $_->{group} } @columns ]) or return;
+		options => [ { id => '', name => 'Nothing', full => 'one list' }, map { +{ id => $_->{id}, name => $_->{name} } } grep { $_->{group} } $self->list_columns ]) or return;
 	$self->set_display(group => $pick->{id});
 	$self->show_items(keep => 1);
 }
@@ -1012,12 +1364,18 @@ sub cell_parts {
 sub fit { my ($v, $w) = @_; length $v > $w ? substr($v, 0, $w - 1) . '…' : sprintf '%-*s', $w, $v }
 
 sub item_row {
-	my ($self, $i) = @_;
+	my ($self, $i, $row) = @_;
+	# In the tree, a parent says if it is open and how many subtasks it hides;
+	# a subtask is indented under it.
+	my $tree = !$row || !defined $row->{depth} ? ''
+		: ('  ' x (($row->{depth} || 1) - 1)) . ($row->{depth} ? '└ ' : '') . ($row->{kids} ? ($row->{open} ? '▾ ' : "▸ ($row->{kids}) ") : '');
+	my $item = $i;
+	$i = { %$i, title => $tree . ($i->{title} // '') } if $tree ne '';
 	my $closed = ($i->{state} // '') eq 'closed' && ($i->{status} // '') ne 'closed'
 		&& !grep { $_->{id} eq 'state' } @{ $self->{layout} };
 	return $self->parts(
-		[ ' ' . ($self->is_selected($i) ? '✓' : ' '), 'green', 'bold' ],
-		[ ($self->{store}->is_starred($i) ? '*' : ' ') . ' ', 'yellow', 'bold' ],
+		[ ' ' . ($self->is_selected($item) ? '✓' : ' '), 'green', 'bold' ],
+		[ ($self->{store}->is_starred($item) ? '*' : ' ') . ' ', 'yellow', 'bold' ],
 		(map { $self->cell_parts($_, $i) } @{ $self->{layout} }),
 		$closed ? [ ' (closed)', 'red' ] : (),
 	);
@@ -1074,7 +1432,7 @@ sub select_none {
 
 sub selection_changed {
 	my ($self) = @_;
-	%$_ = (%$_, $self->item_row($_->{item})) for grep { $_->{item} } @{ $self->{rows} };
+	%$_ = (%$_, $self->item_row($_->{item}, $_)) for grep { $_->{item} } @{ $self->{rows} };
 	$self->set_rows($self->{items_lb}, $self->{rows});
 	$self->show_header;
 	my $n = () = $self->selected;
@@ -1091,16 +1449,33 @@ sub current_item {
 
 # The fields of the filter form: the filter key, its name, and how it is set.
 my @form_fields = (
-	{ key => 'search', name => 'Search', kind => 'text', hint => 'words in the title or description' },
-	{ key => 'status', name => 'Status', kind => 'one', from => 'status' },
-	{ key => 'label', name => 'Labels', kind => 'many', from => 'labels' },
-	{ key => 'not_label', name => 'Without labels', kind => 'many', from => 'labels' },
-	{ key => 'milestone', name => 'Milestone', kind => 'one', from => 'milestone', extra => [qw(none any)] },
-	{ key => 'assignee', name => 'Assignee', kind => 'many', from => 'assignees', extra => [qw(me none any)] },
+	{ key => 'type', name => 'Type', kind => 'type' },
+	{ key => 'search', name => 'Search', kind => 'text', hint => 'words in the title or description', types => [qw(issue mr)] },
+	{ key => 'status', name => 'Status', kind => 'one', from => 'status', types => ['issue'] },
+	{ key => 'status', name => 'Status', kind => 'one', types => ['pipeline'],
+		choices => [qw(success failed running pending canceled skipped manual created)] },
+	{ key => 'state', name => 'State', kind => 'one', choices => [qw(opened merged closed all)], types => ['mr'] },
+	{ key => 'draft', name => 'Draft', kind => 'one', choices => [qw(yes no)], types => ['mr'] },
+	{ key => 'reviewer', name => 'Reviewer', kind => 'many', from => 'reviewers', extra => [qw(me none any)], types => ['mr'] },
+	{ key => 'label', name => 'Labels', kind => 'many', from => 'labels', types => [qw(issue mr)] },
+	{ key => 'not_label', name => 'Without labels', kind => 'many', from => 'labels', types => [qw(issue mr)] },
+	{ key => 'milestone', name => 'Milestone', kind => 'one', from => 'milestone', extra => [qw(none any)], types => [qw(issue mr)] },
+	{ key => 'assignee', name => 'Assignee', kind => 'many', from => 'assignees', extra => [qw(me none any)], types => [qw(issue mr)] },
 	{ key => 'author', name => 'Author', kind => 'one', from => 'author', extra => ['me'] },
-	{ key => 'state', name => 'Open or closed', kind => 'one', choices => [qw(opened closed all)] },
+	{ key => 'branch', name => 'Branch', kind => 'one', from => 'branch', types => [qw(mr pipeline)] },
+	{ key => 'target', name => 'Target branch', kind => 'one', from => 'target', types => ['mr'] },
+	{ key => 'state', name => 'Open or closed', kind => 'one', choices => [qw(opened closed all)], types => ['issue'] },
 	{ key => 'project', name => 'Project', kind => 'text', hint => 'a project or group; empty for the tracker\'s own' },
 );
+
+# The types of items a filter can list, by name.
+my @item_types = ([ issue => 'Issues' ], [ mr => 'Merge requests or pull requests' ], [ pipeline => 'Pipelines or workflow runs' ]);
+
+# The form's fields for a type of items.
+sub form_fields {
+	my ($self, $type) = @_;
+	return grep { !$_->{types} || grep { $_ eq $type } @{ $_->{types} } } @form_fields;
+}
 
 # A form for the filter, with a picker for each field, and the sort and
 # grouping. new: start from no filter, for a new view.
@@ -1112,7 +1487,7 @@ sub filter_form {
 	my %f = $o{new} ? () : %{ $copy->({ map { $_ => $cur->{filter}{$_} } grep { $_ ne 'dropped' } keys %{ $cur->{filter} // {} } }) };
 	# A saved view's own GitLab filter, which has no text form, is kept as it is.
 	my $native = ref $f{native} ? delete $f{native} : undef;
-	my ($order, $group) = ($self->display('order'), $self->display('group') // 'milestone');
+	my ($order, $group) = ($self->sort_order, $self->group_by);
 	my $cui = $self->{cui};
 	my $from = $cui->focus_path(-1);
 	my @actions = (
@@ -1120,9 +1495,13 @@ sub filter_form {
 		{ act => 'save', name => '▸ Save as a view...' },
 		{ act => 'text', name => '▸ Edit as text...' },
 	);
-	my @rows = (@form_fields, { key => 'order', name => 'Sort' }, { key => 'group', name => 'Group' }, {}, @actions);
+	# The fields change with the type of items.
+	my @rows;
+	my $rows_for = sub { ($self->form_fields($_[0]), { key => 'order', name => 'Sort' }, { key => 'group', name => 'Group' }, {}, @actions) };
+	my $most = max(map { scalar(my @r = $rows_for->($_->[0])) } @item_types);
+	@rows = $rows_for->(filter_type(\%f));
 	my $w = $cui->add('form', 'Window', -border => 1, -centered => 1, -title => ($o{new} ? 'New view' : "Filter: $cur->{title}") . " on $cur->{tracker}",
-		-width => ($COLS < 84 ? $COLS - 4 : 80), -height => ($LINES < @rows + 7 ? $LINES - 2 : @rows + 5));
+		-width => ($COLS < 84 ? $COLS - 4 : 80), -height => ($LINES < $most + 7 ? $LINES - 2 : $most + 5));
 	my @spans;
 	my $lb = $w->add('rows', 'App::Tissues::UI::List', -spans => sub { $spans[ $_[0] ] }, -y => 0, -padbottom => 3,
 		-values => [], -labels => {}, -bar => 1, -htmltext => 0);
@@ -1133,6 +1512,7 @@ sub filter_form {
 		-text => 'Enter: change or do  Delete: clear  /: as text  Esc: cancel');
 	my $job;
 	my $show = sub {
+		@rows = $rows_for->(filter_type(\%f));
 		my @r = map {
 			my $r = $_;
 			!$r->{name} ? +{ text => '' }
@@ -1175,8 +1555,21 @@ sub filter_form {
 			return $w->loose_focus;
 		}
 		return if !$r->{key};
-		if ($r->{key} eq 'order') {
-			my $pick = $self->pick_order($order) or return;
+		my $type = filter_type(\%f);
+		if ($r->{key} eq 'type') {
+			my $pick = $self->pick(title => 'Type of items', current => [ map { $_->[1] } grep { $_->[0] eq $type } @item_types ],
+				options => [ map { +{ id => $_->[0], name => $_->[1] } } @item_types ]) or return;
+			return if $pick->{id} eq $type;
+			# Fields of the old type that the new one lacks are dropped, and the
+			# sort and grouping start again.
+			my %keep = map { $_->{key} => 1 } $self->form_fields($pick->{id});
+			delete @f{ grep { !$keep{$_} && $_ ne 'not_label' || $_ eq 'not_label' && !$keep{label} } keys %f };
+			delete $f{state} if $f{state} && $f{state} eq 'merged' && $pick->{id} ne 'mr';
+			$pick->{id} eq 'issue' ? delete $f{type} : ($f{type} = $pick->{id});
+			($order, $group) = (undef, $default_group{ $pick->{id} });
+		} elsif ($r->{key} eq 'order') {
+			my $pick = $self->pick_order($order, undef, $type) or return;
+
 			my $dir = $pick->{id} && $self->pick(title => "Sort by $pick->{name}",
 				options => [ { id => 0, name => 'ascending' }, { id => 1, name => 'descending' } ]);
 			return if $pick->{id} && !$dir;
@@ -1185,7 +1578,7 @@ sub filter_form {
 		} elsif ($r->{key} eq 'group') {
 			my $pick = $self->pick(title => 'Group items by', current => [ $group ? $column{$group}{name} : 'Nothing' ],
 				options => [ { id => '', name => 'Nothing', full => 'one list' },
-					map { +{ id => $_->{id}, name => $_->{name} } } grep { $_->{group} } @columns ]) or return;
+					map { +{ id => $_->{id}, name => $_->{name} } } grep { $_->{group} } $self->list_columns($type) ]) or return;
 			$group = $pick->{id};
 		} else {
 			$self->form_edit($r, \%f, $cur) or return;
@@ -1223,9 +1616,11 @@ sub filter_form {
 sub form_value {
 	my ($self, $r, $f, $order, $group) = @_;
 	if ($r->{key} eq 'order') {
+		$order //= $default_order{ filter_type($f) };
 		return [ $order ? $column{ $order->{column} }{name} . ($order->{desc} ? ' ↓' : ' ↑') : 'status, then number' ];
 	}
 	return [ $group ? $column{$group}{name} : 'nothing' ] if $r->{key} eq 'group';
+	if ($r->{key} eq 'type') { my $t = filter_type($f); return [ map { $_->[1] } grep { $_->[0] eq $t } @item_types ] }
 	my $v = $f->{ $r->{key} };
 	my @v = ref $v ? @$v : defined $v ? $v : ();
 	return [ $r->{key} eq 'state' ? 'opened' : 'any', $theme{dim} ], $r->{hint} ? [ "   $r->{hint}", $theme{dim} ] : () if !@v;
@@ -1269,7 +1664,7 @@ sub form_options {
 	my %seen;
 	my @items = @{ $self->{items} // [] };
 	my @v = map { ref $_ ? @$_ : defined $_ && $_ ne '' ? $_ : () } map { $_->{ $r->{from} } } @items;
-	my $what = { labels => 'labels', milestone => 'milestones', assignees => 'users', author => 'users' }->{ $r->{from} };
+	my $what = { labels => 'labels', milestone => 'milestones', assignees => 'users', author => 'users', reviewers => 'users' }->{ $r->{from} };
 	if ($what) {
 		my $b = $self->backend($cur->{tracker});
 		my $key = "$cur->{tracker}\0$what";
@@ -1367,6 +1762,7 @@ sub delete_view {
 	my ($self) = @_;
 	my $row = $self->{vrows}[ $self->{views_lb}->get_active_id // -1 ] or return;
 	return if !$row->{kind} || $row->{kind} eq 'starred';
+	return $self->message('Views under My work come with tissues and stay.') if $row->{kind} eq 'builtin';
 	my $name = $row->{view}{name};
 	my $where = $row->{kind} eq 'remote' ? " from $row->{tracker} for everyone it's shared with" : '';
 	$self->dialog(-title => 'Delete view', -message => "Delete the view \"$name\"$where?",
@@ -1383,6 +1779,333 @@ sub delete_view {
 sub show_help {
 	my ($self) = @_;
 	$self->dialog(-title => 'Keys', -message => $help);
+}
+
+## Pipelines and jobs
+
+# The pipeline of an item: a pipeline itself, or a merge request's latest.
+# undef when there is none.
+sub pipeline_of {
+	my ($self, $item) = @_;
+	return $item if ($item->{kind} // '') eq 'pipeline';
+	my $p = $item->{pipeline} or return;
+	return if !defined $p->{id};
+	return { %$p, kind => 'pipeline', tracker => $item->{tracker}, project => $p->{project} // $item->{project},
+		ref => "#$p->{id}", title => $item->{title}, branch => $item->{branch} };
+}
+
+sub build_jobs {
+	my ($self) = @_;
+	my $w = $self->{jobs_win} = $self->{cui}->add('jobs', 'Window', -title => 'Jobs');
+	$self->{jobs_header} = $w->add('header', 'App::Tissues::UI::Line', -y => 0, -width => -1, -text => '');
+	$w->add('rule_top', 'App::Tissues::UI::Rule', -y => 1, -height => 1);
+	my @rows;
+	my $lb = $self->{jobs_lb} = $w->add('jobs', 'App::Tissues::UI::List', -y => 2, -padbottom => 2, -bar => 1,
+		-spans => sub { $rows[ $_[0] ]{spans} }, -htmltext => 0, -values => [], -labels => {}, -title => 'Jobs');
+	$self->{jobs_rows} = \@rows;
+	$lb->{-bindings} = { list_bindings() };
+	$self->{rule_jobs} = $w->add('rule', 'App::Tissues::UI::Rule', -y => -2, -height => 1);
+	$self->{jobs_footer} = $w->add('footer', 'App::Tissues::UI::Line', -y => -1, -width => -1, -text => '');
+	my $job = sub { my $r = $rows[ $lb->get_active_id // -1 ]; $r && $r->{job} };
+	my $back = sub { $self->stop_job($self->{jobs_job}); $self->leave_to($self->{jobs_from}) };
+	$lb->set_binding(sub { my $j = $job->() or return; $self->open_log($j) }, @ENTER, KEY_RIGHT);
+	$lb->set_binding($back, $ESC, KEY_LEFT, KEY_BACKSPACE, 'q');
+	$lb->set_binding(sub { $self->load_jobs }, 'r', "\cR", KEY_F(5));
+	$lb->set_binding(sub { $self->job_action($job->(), 'retry_job') }, 'R');
+	$lb->set_binding(sub { $self->job_action($job->(), 'play_job') }, 'p');
+	$lb->set_binding(sub { $self->job_action($job->(), 'cancel_job') }, 'X');
+	$lb->set_binding(sub { $self->pipeline_action('retry_pipeline') }, 'F');
+	$lb->set_binding(sub { $self->pipeline_action('cancel_pipeline') }, 'C');
+	$lb->set_binding(sub { $self->watch($self->{jobs_pipeline}) }, 'w');
+	$lb->set_binding(sub { my $j = $job->(); $self->browse($j ? $j->{url} : $self->{jobs_pipeline}{url}, $j ? $j->{name} : $self->{jobs_pipeline}{ref}) }, 'o');
+	$self->bind_mouse($lb, sub { my $j = $job->() or return; $self->open_log($j) });
+	$self->set_line($self->{jobs_footer}, $self->key_hints([ Enter => 'log' ], [ R => 'retry job' ], [ p => 'play' ], [ X => 'cancel job' ],
+		[ F => 'retry failed' ], [ C => 'cancel pipeline' ], [ w => 'watch' ], [ o => 'browser' ], [ r => 'refresh' ], [ Esc => 'back' ]));
+}
+
+# Goes back to where a screen was opened from: the item, or the list.
+sub leave_to {
+	my ($self, $from) = @_;
+	if ($from && $from eq 'detail' && $self->{detail_item}) {
+		$self->{detail_win}->focus;
+		$self->{detail_view}->focus;
+	} else {
+		$self->{win}->focus;
+		$self->{items_lb}->focus;
+	}
+}
+
+# Opens the jobs of an item's pipeline, stage by stage.
+sub open_jobs {
+	my ($self, $item) = @_;
+	$item //= $self->current_item or return;
+	my $p = $self->pipeline_of($self->{details}{ $self->{store}->star_key($item) } // $item)
+		or return $self->message("$item->{ref} has no pipeline yet.");
+	$p->{tracker} //= $item->{tracker};
+	$self->{jobs_from} = $self->{cui}->focus_path(-1) == $self->{detail_view} ? 'detail' : 'list';
+	$self->{jobs_pipeline} = $p;
+	@{ $self->{jobs_rows} } = ({ $self->parts([ '  loading jobs...', $theme{dim} ]) });
+	$self->set_rows($self->{jobs_lb}, $self->{jobs_rows});
+	$self->jobs_header;
+	$self->{jobs_win}->focus;
+	$self->{jobs_lb}->focus;
+	$self->load_jobs;
+}
+
+sub jobs_header {
+	my ($self) = @_;
+	my $p = $self->{jobs_pipeline};
+	$self->set_line($self->{jobs_header}, [ ' Pipeline ', $theme{dim} ], [ $p->{ref}, 'yellow', 'bold' ],
+		[ '  ' . pipeline_text($p->{status}), $self->status_colour($p->{status}) ],
+		[ '  ' . join(' · ', grep { defined && $_ ne '' } $p->{branch}, $p->{project}, $p->{title}), $theme{dim} ]);
+	$self->{jobs_win}->title("Pipeline $p->{ref}");
+}
+
+# Loads the pipeline's jobs in the background.
+sub load_jobs {
+	my ($self) = @_;
+	my $p = $self->{jobs_pipeline} or return;
+	my $b = $self->backend($p->{tracker});
+	$self->stop_job($self->{jobs_job});
+	$self->{jobs_job} = $self->background(sub { $_[0]->({ jobs => $b->jobs($p), pipeline => eval { $b->item($p) } }) }, sub {
+		my ($m) = @_;
+		return $self->message('Could not load the jobs: ' . ($m->{error} =~ s/\s+$//r)) if $m->{error};
+		return if $self->{jobs_pipeline} != $p;
+		if (my $now = $m->{pipeline}) { $p->{$_} = $now->{$_} for grep { defined $now->{$_} } qw(status duration title branch url) }
+		$self->show_jobs($m->{jobs});
+	});
+}
+
+sub show_jobs {
+	my ($self, $jobs) = @_;
+	my ($stage, @rows) = ('');
+	for my $j (@$jobs) {
+		if (($j->{stage} // '') ne $stage) {
+			$stage = $j->{stage} // '';
+			push @rows, { $self->parts([ " $stage", $theme{heading}, 'bold' ]) };
+		}
+		push @rows, { job => $j, $self->parts([ '   ' . pipeline_sign($j->{status}) . ' ', $self->status_colour($j->{status}), 'bold' ],
+			[ sprintf('%-44s ', $j->{name}) ], [ sprintf('%-9s ', $j->{status}), $self->status_colour($j->{status}) ],
+			[ sprintf('%-9s', duration($j->{duration})), $theme{dim} ],
+			$j->{allow_failure} && $j->{status} eq 'failed' ? [ ' allowed to fail', $theme{dim} ] : ()) };
+	}
+	@rows = ({ $self->parts([ '  no jobs', $theme{dim} ]) }) if !@rows;
+	my $was = $self->{jobs_lb}->get_active_id;
+	@{ $self->{jobs_rows} } = @rows;
+	$self->set_rows($self->{jobs_lb}, $self->{jobs_rows});
+	# The first failed job is where to look, the first time.
+	if (!defined $was || $was == 0) {
+		my ($first) = grep { $rows[$_]{job} && $rows[$_]{job}{status} eq 'failed' && !$rows[$_]{job}{allow_failure} } 0 .. $#rows;
+		($first) = grep { $rows[$_]{job} } 0 .. $#rows if !defined $first;
+		$self->{jobs_lb}{-ypos} = $first // 0;
+	}
+	$self->jobs_header;
+	$self->{jobs_win}->intellidraw;
+}
+
+# Asks, then runs an action on a job: retry_job, play_job or cancel_job.
+sub job_action {
+	my ($self, $job, $action) = @_;
+	return $self->message('Move to a job first.') if !$job;
+	my %verb = (retry_job => 'Retry', play_job => 'Run', cancel_job => 'Cancel');
+	$self->dialog(-title => "$verb{$action} job", -message => "$verb{$action} the job $job->{name}?", -buttons => [ 'yes', 'no' ]) or return;
+	my $p = $self->{jobs_pipeline};
+	$self->guard(sub { $self->backend($p->{tracker})->$action($job, $p) }, 'Asking...') or return;
+	$self->message("$job->{name}: " . lc($verb{$action}) . ' asked for.');
+	$self->load_jobs;
+}
+
+# Asks, then retries the failed jobs of the pipeline, or cancels it.
+sub pipeline_action {
+	my ($self, $action) = @_;
+	my $p = $self->{jobs_pipeline} or return;
+	my $what = $action eq 'retry_pipeline' ? 'Retry the failed jobs of' : 'Cancel';
+	$self->dialog(-title => 'Pipeline', -message => "$what pipeline $p->{ref}?", -buttons => [ 'yes', 'no' ]) or return;
+	$self->guard(sub { $self->backend($p->{tracker})->$action($p) }, 'Asking...') or return;
+	$self->message("Pipeline $p->{ref}: " . ($action eq 'retry_pipeline' ? 'retry' : 'cancel') . ' asked for.');
+	$self->load_jobs;
+}
+
+sub build_log {
+	my ($self) = @_;
+	my $w = $self->{log_win} = $self->{cui}->add('log', 'Window', -title => 'Log');
+	$self->{log_header} = $w->add('header', 'App::Tissues::UI::Line', -y => 0, -width => -1, -text => '');
+	$w->add('rule_top', 'App::Tissues::UI::Rule', -y => 1, -height => 1);
+	my $v = $self->{log_view} = $w->add('text', 'App::Tissues::UI::Viewer', -y => 2, -padbottom => 2, -ipadleft => 1,
+		-wrapping => 1, -title => 'Log', -text => '');
+	$self->{rule_log} = $w->add('rule', 'App::Tissues::UI::Rule', -y => -2, -height => 1);
+	my $footer = $w->add('footer', 'App::Tissues::UI::Line', -y => -1, -width => -1, -text => '');
+	$v->set_binding('cursor-pageup', KEY_SR);
+	$v->set_binding('cursor-pagedown', KEY_SF);
+	$v->set_binding(sub { delete $self->{log_job}; delete $self->{log_due}; $self->{jobs_win}->focus; $self->{jobs_lb}->focus }, $ESC, KEY_LEFT, KEY_BACKSPACE, 'q');
+	$v->set_binding(sub { $self->load_log }, 'r', "\cR", KEY_F(5));
+	$v->set_binding(sub { $self->job_action($self->{log_job}, 'retry_job') }, 'R');
+	$v->set_binding(sub { $self->browse($self->{log_job}{url}, $self->{log_job}{name}) }, 'o');
+	$self->bind_mouse($v);
+	$self->set_line($footer, $self->key_hints([ Home => 'start' ], [ End => 'end' ], [ r => 'refresh' ], [ R => 'retry' ], [ o => 'browser' ], [ Esc => 'back' ]));
+}
+
+# Shows a job's log, at its end, following it while the job runs.
+sub open_log {
+	my ($self, $job) = @_;
+	$self->{log_job} = $job;
+	delete $self->{log_shown};
+	$self->{log_view}->text('Loading the log...');
+	$self->log_header;
+	$self->{log_win}->focus;
+	$self->{log_view}->focus;
+	$self->load_log;
+}
+
+sub log_header {
+	my ($self) = @_;
+	my $j = $self->{log_job} or return;
+	my $live = $j->{status} =~ /^(?:running|pending|created)$/;
+	$self->set_line($self->{log_header}, [ ' ' . pipeline_sign($j->{status}) . ' ', $self->status_colour($j->{status}), 'bold' ],
+		[ $j->{name}, 'default', 'bold' ], [ "  $j->{status}", $self->status_colour($j->{status}) ],
+		[ '  ' . join(' · ', grep { $_ ne '' } ($j->{stage} // ''), duration($j->{duration}), "pipeline $self->{jobs_pipeline}{ref}"), $theme{dim} ],
+		$live ? [ '  following, every 5s', $theme{dim} ] : ());
+	$self->{log_win}->title("Log of $j->{name}");
+}
+
+# Loads the log, and the job's status with it, in the background.
+sub load_log {
+	my ($self) = @_;
+	my $j = $self->{log_job} or return;
+	my $p = $self->{jobs_pipeline};
+	my $b = $self->backend($p->{tracker});
+	delete $self->{log_due};
+	$self->stop_job($self->{log_load});
+	$self->{log_load} = $self->background(sub {
+		my $send = shift;
+		my $log = $b->job_log($j, $p);
+		my $jobs = eval { $b->jobs($p) } // [];
+		my ($now) = grep { $_->{id} eq $j->{id} } @$jobs;
+		$send->({ log => $log, job => $now });
+	}, sub {
+		my ($m) = @_;
+		return if ($self->{log_job} // 0) != $j;
+		return $self->{log_view}->text("Could not load the log: $m->{error}") if $m->{error};
+		%$j = (%$j, %{ $m->{job} }) if $m->{job};
+		$self->show_log($m->{log} // '');
+		$self->log_header;
+		if ($j->{status} =~ /^(?:running|pending|created)$/) {
+			$self->{log_due} = Time::HiRes::time() + 5;
+			$self->start_poll;
+		}
+	});
+}
+
+# Shows the log text; at the end, unless the reader has moved up.
+sub show_log {
+	my ($self, $log) = @_;
+	my $v = $self->{log_view};
+	return if defined $self->{log_shown} && $log eq $self->{log_shown};
+	my $at_end = !defined $self->{log_shown} || ($v->{-ypos} // 0) >= ($self->{log_lines} // 0) - 2;
+	$self->{log_shown} = $log;
+	$self->{log_lines} = ($log =~ tr/\n//);
+	$v->{-rules} = [ [ qr/^(.*\b(?:ERROR|Error|error|FAILED|Failed|failed|fatal)\b.*)$/, 'red' ],
+		[ qr/^(.*\b(?:WARNING|Warning|warning)\b.*)$/, 'yellow' ], [ qr/^(\$ .*)$/, 'green', 'bold' ] ];
+	$v->text($log eq '' ? '(the log is empty, or the tracker no longer keeps it)' : $log);
+	$v->cursor_to_end if $at_end;
+	$v->intellidraw;
+}
+
+# Watches a pipeline, or a merge request's, and says when it has finished.
+sub watch {
+	my ($self, $item) = @_;
+	$item //= $self->current_item or return;
+	my $p = $self->pipeline_of($self->{details}{ $self->{store}->star_key($item) } // $item)
+		or return $self->message("$item->{ref} has no pipeline to watch.");
+	$p->{tracker} //= $item->{tracker};
+	my $key = "$p->{tracker}\0$p->{project}\0$p->{id}";
+	if (my $w = delete $self->{watches}{$key}) {
+		$self->stop_job($w);
+		$self->show_header;
+		return $self->message("Stopped watching pipeline $p->{ref}.");
+	}
+	my $b = $self->backend($p->{tracker});
+	my $what = "Pipeline $p->{ref}" . (($item->{kind} // '') ne 'pipeline' ? " of $item->{ref}" : '') . ($p->{branch} ? " on $p->{branch}" : '');
+	my $job = $self->{watches}{$key} = $self->background(sub {
+		my $send = shift;
+		while (1) {
+			my $now = eval { $b->item($p) };
+			my $status = $now ? $now->{status} : undef;
+			$send->({ status => $status }) if defined $status;
+			return if defined $status && $status !~ /^(?:running|pending|created|preparing|waiting_for_resource|scheduled)$/;
+			sleep 15;
+		}
+	}, sub {
+		my ($m) = @_;
+		return if !defined $m->{status} || $m->{status} =~ /^(?:running|pending|created|preparing|waiting_for_resource|scheduled)$/;
+		delete $self->{watches}{$key};
+		Curses::beep();
+		$self->message("$what finished: " . pipeline_text($m->{status}));
+		$self->notify("$what finished: " . pipeline_text($m->{status}), $item->{title} // '');
+		$self->show_header;
+	}, sub { delete $self->{watches}{$key}; $self->show_header });
+	$job->{slow} = 1;
+	$self->show_header;
+	$self->message("Watching $what. You will hear a beep when it finishes; w again stops.");
+}
+
+## Merge requests
+
+# What can be done with a merge request or pull request, from a menu.
+sub mr_actions {
+	my ($self, @items) = @_;
+	@items = grep { ($_->{kind} // '') eq 'mr' } @items;
+	return $self->message('Move to a merge request first.') if !@items;
+	my $one = @items == 1 ? $items[0] : undef;
+	my @do = (
+		{ id => 'approve', name => 'Approve' },
+		{ id => 'unapprove', name => 'Take back my approval' },
+		{ id => 'ready', name => 'Mark as ready' },
+		{ id => 'draft', name => 'Mark as draft' },
+		{ id => 'reviewers', name => 'Reviewers...' },
+		$one ? ({ id => 'merge', name => 'Merge...' }, { id => 'auto', name => 'Merge when the pipeline succeeds' },
+			{ id => 'jobs', name => 'Pipeline jobs and logs' }, { id => 'watch', name => 'Watch the pipeline' }) : (),
+	);
+	my $pick = $self->pick(title => 'Merge request ' . $self->refs(@items), options => \@do) or return;
+	my $b = sub { $self->backend($_[0]{tracker}) };
+	my $id = $pick->{id};
+	return $self->open_jobs($one) if $id eq 'jobs';
+	return $self->watch($one) if $id eq 'watch';
+	return $self->change_reviewers(@items) if $id eq 'reviewers';
+	return $self->changed(\@items, 'approved', sub { $b->($_[0])->approve($_[0]) }) if $id eq 'approve';
+	return $self->changed(\@items, 'approval taken back', sub { $b->($_[0])->unapprove($_[0]) }) if $id eq 'unapprove';
+	return $self->changed(\@items, 'marked as ready', sub { $b->($_[0])->set_draft($_[0], 0) }) if $id eq 'ready';
+	return $self->changed(\@items, 'marked as draft', sub { $b->($_[0])->set_draft($_[0], 1) }) if $id eq 'draft';
+	my $auto = $id eq 'auto';
+	my $how = $self->pick(title => ($auto ? 'Merge when the pipeline succeeds: ' : 'Merge ') . "$one->{ref}", options => [
+		{ id => 'merge', name => 'Merge', full => "into $one->{target}" },
+		{ id => 'squash', name => 'Squash and merge' },
+		{ id => 'merge_rm', name => 'Merge, and delete the branch', full => $one->{branch} },
+		{ id => 'squash_rm', name => 'Squash and merge, and delete the branch' },
+	]) or return;
+	$self->dialog(-title => 'Merge', -buttons => [ 'yes', 'no' ], -message => ($auto ? 'Merge when the pipeline succeeds' : 'Merge')
+		. " $one->{ref} $one->{title}\n\n$one->{branch} → $one->{target}?") or return;
+	$self->changed([$one], $auto ? 'will merge when the pipeline succeeds' : 'merged', sub {
+		$b->($_[0])->merge($_[0], when_pipeline_succeeds => $auto, squash => $how->{id} =~ /squash/ ? 1 : 0,
+			remove_branch => $how->{id} =~ /_rm$/ ? 1 : 0);
+	});
+}
+
+sub change_reviewers {
+	my ($self, @items) = @_;
+	$self->same_project(@items) or return;
+	my $opts = $self->options($items[0], 'users') or return;
+	my ($add, $remove) = $self->pick_names('Reviewers', 'reviewers', $opts, @items) or return;
+	return $self->message($self->refs(@items) . ': reviewers unchanged.') if !@$add && !@$remove;
+	my %by = map { $_->{name} => $_ } @$opts;
+	my %drop = map { $_->{name} => 1 } @$remove;
+	$self->changed(\@items, $self->what_changed($add, $remove), sub {
+		my ($item) = @_;
+		my %seen;
+		my @keep = grep { !$seen{ $_->{name} }++ }
+			(map { $by{$_} // { id => $_, name => $_ } } grep { !$drop{$_} } @{ $item->{reviewers} // [] }), @$add;
+		$self->backend($item->{tracker})->set_reviewers($item, \@keep);
+	});
 }
 
 ## The opened item
@@ -1418,6 +2141,7 @@ sub bind_viewer {
 sub open_item {
 	my ($self, $item) = @_;
 	$item //= $self->current_item or return;
+	return $self->open_jobs($item) if ($item->{kind} // '') eq 'pipeline';
 	if ($self->pane ne 'off') {
 		$self->{pane_key} = $self->{store}->star_key($item);
 		$self->show_in_pane($self->{details}{ $self->{pane_key} } // $item);
@@ -1450,38 +2174,126 @@ sub show_detail {
 # what the list knows.
 sub render {
 	my ($self, $view, $d) = @_;
+	my $kind = $d->{kind} // 'issue';
 	my $line = sub { sprintf "%-11s %s\n", "$_[0]:", $_[1] // '' };
+	my $names = sub { join(', ', @{ $_[0] // [] }) || 'none' };
 	my $star = $self->{store}->is_starred($d);
-	my $text = ($star ? '* ' : '') . "$d->{ref}  $d->{title}\n\n"
-		. $line->(Project => "$d->{tracker}: $d->{project}")
-		. $line->(Status => $d->{status})
-		. $line->(State => $d->{state})
-		. $line->(Milestone => $d->{milestone} // 'none')
-		. $line->(Assignees => join(', ', @{ $d->{assignees} }) || 'none')
-		. $line->(Labels => join(', ', @{ $d->{labels} }) || 'none')
-			. ($d->{author} ? $line->(Author => join ', ', grep { $_ } $d->{author}, when($d->{created})) : '')
+	my $section = sub { my ($name, $body) = @_; "\n$name\n" . ('-' x length $name) . "\n$body" };
+	my $text = ($star ? '* ' : '') . "$d->{ref}  $d->{title}\n\n" . $line->(Project => "$d->{tracker}: $d->{project}");
+	# Shown from the Inbox: what happened, first.
+	my $e = $d->{inbox};
+	$text .= $line->(Inbox => join(' ', grep { defined } $e->{author}, $e->{action}) . ', ' . when($e->{created}))
+		. (defined $e->{body} && $e->{body} =~ /\S/ ? join('', map { "  > $_\n" } split /\n/, $e->{body}) : '') if $e;
+	if ($kind eq 'pipeline') {
+		$text .= $line->(Status => pipeline_text($d->{status}))
+			. $line->(Branch => $d->{branch})
+			. ($d->{workflow} ? $line->(Workflow => $d->{workflow}) : '')
+			. $line->('Started by' => $d->{author})
+			. ($d->{source} ? $line->(Source => $d->{source}) : '')
+			. ($d->{sha} ? $line->(Commit => $d->{sha}) : '')
+			. $line->(Duration => duration($d->{duration}) || '-');
+	} else {
+		$text .= $line->(Status => $d->{status});
+		$text .= $line->(State => $d->{state}) if $kind eq 'issue';
+		$text .= $line->(Parent => "$d->{parent}{ref}" . ($d->{parent}{title} ? "  $d->{parent}{title}" : '')) if $d->{parent};
+		if ($kind eq 'mr') {
+			$text .= $line->(Branch => ($d->{branch} // '?') . ' → ' . ($d->{target} // '?'))
+				. $line->(Pipeline => $d->{pipeline} ? pipeline_text($d->{pipeline}{status}) : 'none')
+				. $line->(Approval => $d->{approved} ? 'approved' . (@{ $d->{approved_by} // [] } ? ' by ' . join(', ', @{ $d->{approved_by} }) : '')
+					: $d->{approvals_left} ? "$d->{approvals_left} more needed" : 'not approved')
+				. (defined $d->{mergeable} || $d->{conflicts} ? $line->(Merge => $d->{conflicts} ? 'has conflicts' : $d->{mergeable} ? 'can be merged' : 'cannot be merged yet') : '')
+				. $line->(Reviewers => $names->($d->{reviewers}));
+		}
+		$text .= $line->(Milestone => $d->{milestone} // 'none')
+			. $line->(Assignees => $names->($d->{assignees}))
+			. $line->(Labels => $names->($d->{labels}));
+	}
+	$text .= ($d->{author} && $kind ne 'pipeline' ? $line->(Author => join ', ', grep { $_ } $d->{author}, when($d->{created})) : '')
 		. $line->(Updated => when($d->{updated}))
-		. $line->(Link => $d->{url})
-		. "\nDescription\n-----------\n" . (!defined $d->{description} ? 'Loading...' : $d->{description} =~ /\S/ ? $d->{description} : '(none)') . "\n"
-		. ($d->{comments} ? "\nComments (" . @{ $d->{comments} } . ")\n------------\n"
-			. join '', map { "\n$_->{author}, " . when($_->{created}) . ":\n$_->{body}\n" } @{ $d->{comments} } : '');
+		. $line->(Link => $d->{url});
+	# A pipeline's jobs, stage by stage; a merge request's failed ones.
+	my $jobs = $kind eq 'pipeline' ? $d->{jobs} : $d->{pipeline} && $d->{pipeline}{jobs};
+	if ($jobs && $kind eq 'pipeline') {
+		$text .= $section->('Jobs (Enter or J for their logs)', $self->jobs_text($jobs));
+	} elsif ($jobs && (my @failed = grep { $_->{status} eq 'failed' && !$_->{allow_failure} } @$jobs)) {
+		$text .= $section->('Failed jobs (J for their logs)', $self->jobs_text(\@failed));
+	}
+	if ($kind ne 'pipeline') {
+		$text .= $section->('Description', (!defined $d->{description} ? 'Loading...' : $d->{description} =~ /\S/ ? $d->{description} : '(none)') . "\n");
+	}
+	if (my @subtasks = ref $d->{subtasks} eq 'ARRAY' ? @{ $d->{subtasks} } : ()) {
+		my $c = subtask_count($d);
+		$text .= $section->("Subtasks ($c->{done} of $c->{total} done)", join '', map {
+			sprintf "%s %-7s %s%s\n", ($_->{state} // '') eq 'closed' ? '✓' : '○', $_->{ref}, $_->{title} // '',
+				join '', map { "  · $_" } grep { defined && $_ ne '' } ($_->{state} // '') eq 'closed' ? () : $_->{status}, join ', ', @{ $_->{assignees} // [] } } @subtasks);
+	}
+	if (my $mrs = $d->{mrs}) {
+		$text .= $section->(($d->{tracker} && $self->backend($d->{tracker})->isa('App::Tissues::Backend::GitHub') ? 'Pull requests' : 'Merge requests'),
+			(@$mrs ? join('', map { sprintf "%s %-7s %s  %s\n", ($_->{pipeline_status} ? pipeline_sign($_->{pipeline_status}) : ' '),
+				$_->{ref}, $_->{state} // '', $_->{title} // '' } @$mrs) : "(none)\n"));
+	}
+	if (my $changes = $d->{changes}) {
+		$text .= $section->('Changes (' . @$changes . ' files)', join '', map { sprintf "+%-5s -%-5s %s\n", $_->{additions} // 0, $_->{deletions} // 0, $_->{path} } @$changes);
+	}
+	# Comments, with what else happened between them, in time order.
+	my @history = @{ $d->{history} // [] };
+	if ($d->{comments} || @history) {
+		my @c = @{ $d->{comments} // [] };
+		my @events = sort { $a->[0] <=> $b->[0] } (map { [ epoch($_->{created}) // 0, 'c', $_ ] } @c), map { [ epoch($_->{created}) // 0, 'h', $_ ] } @history;
+		my $prev = '';
+		$text .= $section->('Comments (' . @c . ')' . (@history ? ' and history' : ''), join '', map {
+			my ($kind, $x) = @$_[1, 2];
+			my $out = $kind eq 'c' ? ($prev eq 'h' ? "\n" : '') . "\n$x->{author}, " . when($x->{created}) . ":\n$x->{body}\n"
+				: ($prev eq 'c' ? "\n" : '') . '· ' . join(' ', grep { defined } $x->{author}, $x->{text}) . ', ' . when($x->{created}) . "\n";
+			$prev = $kind;
+			$out } @events);
+	}
+	my $ref = qr/(?:#|!|[A-Z][A-Z0-9]*-)\d+/;
 	$view->{-rules} = [
-		[ qr/^(?:\* )?((?:#|[A-Z][A-Z0-9]*-)\d+)  /, 'yellow', 'bold' ],
-		[ qr/^(?:\* )?(?:#|[A-Z][A-Z0-9]*-)\d+  (.+)/, 'default', 'bold' ],
-		[ qr/^([A-Z][a-z]+:)\s/, $theme{dim} ],
-		[ qr/^Status:\s+(.+)/, $self->status_colour($d->{status}) ],
-		[ qr/^(?:Milestone|Assignees|Labels):\s+(none)\s*$/, $theme{dim} ],
+		[ qr/^(?:\* )?($ref)  /, 'yellow', 'bold' ],
+		[ qr/^(?:\* )?$ref  (.+)/, 'default', 'bold' ],
+		[ qr/^([A-Z][a-z]+(?: by)?:)\s/, $theme{dim} ],
+		[ qr/^Status:\s+(.+)/, $self->status_colour($kind eq 'pipeline' ? $d->{status} : $d->{status}) ],
+		[ qr/^Pipeline:\s+(.+)/, $self->status_colour($self->ci_status($d)) ],
+		[ qr/^Approval:\s+(approved.*)/, 'green' ],
+		[ qr/^Merge:\s+(has conflicts)/, 'red' ],
+		[ qr/^Branch:\s+(.+)/, 'magenta' ],
+		[ qr/^(?:Milestone|Assignees|Labels|Reviewers|Pipeline):\s+(none)\s*$/, $theme{dim} ],
 		[ qr/^Link:\s+(\S+)/, 'blue', 'underline' ],
 		(map { [ qr/^Labels:\s+(?:.*?, )?(\Q$_\E)(?=,|\s*$)/, $self->label_colour($d, $_) ] } @{ $d->{labels} // [] }),
-		[ qr/^(\*) (?:#|[A-Z][A-Z0-9]*-)\d+  /, 'yellow', 'bold' ],
-		[ qr/^(Description|Comments \(\d+\))\s*$/, 'yellow', 'bold' ],
+		[ qr/^(\*) $ref  /, 'yellow', 'bold' ],
+		[ qr/^((?:Description|Comments \(\d+\)(?: and history)?|Jobs|Failed jobs|Merge requests|Pull requests|Subtasks|Changes \(\d+ files\))\b.*?)\s*$/, 'yellow', 'bold' ],
 		[ qr/^(-{5,})/, $theme{dim} ],
+		[ qr/^(· .*)$/, $theme{dim} ],
+		[ qr/^(  > .*)$/, 'cyan' ],
 		[ qr/^(\S+), (\d{4}-\d\d-\d\d \d\d:\d\d):\s*$/, 'green', 'bold' ],
+		[ qr/^(\+\d+)\s+(-\d+)/, 'green' ],
+		[ qr/^\+\d+\s+(-\d+)/, 'red' ],
+		$self->sign_rules,
 		[ qr/`[^`]+`/, 'magenta' ],
 	];
 	$view->title("$d->{ref} $d->{title}");
 	$view->text($text);
 	$view->intellidraw;
+}
+
+# Colours for the pipeline signs in a text.
+sub sign_rules {
+	my ($self) = @_;
+	return map { [ qr/(\Q$pipeline_sign{$_}\E)/, $self->status_colour($_) ] } qw(success failed running pending canceled skipped manual);
+}
+
+# Jobs as lines, under a line for each stage.
+sub jobs_text {
+	my ($self, $jobs) = @_;
+	my ($stage, $text) = ('', '');
+	for my $j (@$jobs) {
+		$text .= "\n" . ($j->{stage} // '') . "\n" if ($j->{stage} // '') ne $stage;
+		$stage = $j->{stage} // '';
+		$text .= sprintf "  %s %-40s %-9s %s%s\n", pipeline_sign($j->{status}), $j->{name}, $j->{status}, duration($j->{duration}),
+			$j->{allow_failure} && $j->{status} eq 'failed' ? '  (allowed to fail)' : '';
+	}
+	return $text;
 }
 
 ## The reading pane and the layout
@@ -1521,6 +2333,7 @@ sub load_pane {
 		my $msg = shift;
 		return $self->message("$item->{ref}: " . $msg->{error} =~ s/\s+$//r) if $msg->{error};
 		my $d = $self->{details}{$key} = $msg->{detail};
+		$d->{inbox} = $item->{inbox} if $item->{inbox};
 		$self->show_in_pane($d) if ($self->{pane_key} // '') eq $key;
 	});
 }
@@ -1683,8 +2496,8 @@ sub drag {
 # 1002), so a dragged line can follow the mouse. Turned off again on exit.
 my $motion_on;
 sub report_mouse_motion {
-	my ($self, $on) = @_;
-	return if !-t STDOUT || !$on == !$motion_on;
+	my ($self, $on, $again) = @_;
+	return if !-t STDOUT || !$again && !$on == !$motion_on;
 	Curses::mousemask(Curses::ALL_MOUSE_EVENTS() | ($on ? Curses::REPORT_MOUSE_POSITION() : 0), my $old = 0);
 	syswrite STDOUT, $on ? "\e[?1002h" : "\e[?1002l";
 	$motion_on = $on;
@@ -1736,8 +2549,11 @@ sub update_row {
 	my $key = $self->{store}->star_key($d);
 	for my $row (grep { $_->{item} } @{ $self->{rows} }) {
 		next if $self->{store}->star_key($row->{item}) ne $key;
-		$row->{item}{$_} = $d->{$_} for qw(title status state milestone assignees labels label_colours updated);
-		%$row = (%$row, $self->item_row($row->{item}));
+		$row->{item}{$_} = $d->{$_} for grep { exists $d->{$_} } qw(title status state milestone assignees labels label_colours updated
+			reviewers approved approvals_left branch target author duration);
+		# The list keeps a pipeline's status, not its jobs.
+		$row->{item}{pipeline} = { %{ $d->{pipeline} }, jobs => undef } if $d->{pipeline};
+		%$row = (%$row, $self->item_row($row->{item}, $row));
 	}
 	$self->{store}->refresh_stars($d);
 	$self->set_rows($self->{items_lb}, $self->{rows});
