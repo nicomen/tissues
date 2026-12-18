@@ -25,7 +25,7 @@ use Curses::UI;
 use File::Temp;
 use POSIX ();
 use Time::HiRes ();
-use List::Util qw(max min sum0);
+use List::Util qw(max min sum);
 use Text::Wrap ();
 use App::Tissues::Time qw(ago stamp epoch);
 use App::Tissues::Filter qw(parse format_filter filter_type);
@@ -812,7 +812,7 @@ sub show_header {
 			scalar(@items) . ' items', $when || ()), $theme{dim} ],
 		$sel ? [ " · $sel selected", 'green', 'bold' ] : (),
 		%{ $self->{watches} // {} } ? [ ' · watching ' . keys(%{ $self->{watches} }), 'cyan' ] : (),
-		do { my $n = sum0(values %{ $self->{inbox_count} // {} }); $n ? [ " · $n in the Inbox", 'yellow' ] : () });
+		do { my $n = sum(0, values %{ $self->{inbox_count} // {} }); $n ? [ " · $n in the Inbox", 'yellow' ] : () });
 }
 
 # Builds a row from parts: [text, colour, attribute...].
