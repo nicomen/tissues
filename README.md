@@ -110,6 +110,7 @@ Press `?` in the app for all keys. `perldoc tissues` has the rest.
 | `s` `m` `a` `l` | status, milestone, assignees, labels |
 | `c` `x` `o` `*` | comment, close or reopen, open in browser, star |
 | `M` | merge request actions: approve, merge, draft or ready, reviewers |
+| drag, `y` | in the reading pane or the log: select text with the mouse and copy it; `y` copies the selection, or all the text |
 | `J` `w` | a pipeline's jobs and their logs; watch a pipeline and beep when it ends |
 | `v` `d` | save as a view, delete a view |
 | `r` | refresh |

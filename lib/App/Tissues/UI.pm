@@ -23,6 +23,7 @@ use Curses::UI;
 	};
 }
 use File::Temp;
+use Encode ();
 use POSIX ();
 use Time::HiRes ();
 use List::Util qw(max min sum);
@@ -82,6 +83,8 @@ Items, in the list or opened
   M  merge request actions: approve, merge, draft, reviewers
   J  the pipeline's jobs and logs  w  watch the pipeline, beep when done
   Esc             back to the list (from an opened item or the pane)
+  Drag with the mouse in the reading pane or the log: select text and copy it
+  y               copy the selected text, or all of it
 
 Filter syntax
   label:linux -label:bug status:qa milestone:"Linux - public beta"
@@ -183,7 +186,7 @@ sub run {
 	$self->bind_mouse($items, sub { $self->open_item });
 	# A click on the column names sorts by that column.
 	my $click = $items->{-mousebindings}{ BUTTON1_CLICKED() };
-	$items->set_mouse_binding(sub { my ($w, $ev, $x, $y) = @_; $y < 0 ? $self->sort_by_click($x) : ($w->do_routine($click, $ev, $x, $y), $self->toggle_fold) }, BUTTON1_CLICKED());
+	$items->set_mouse_binding(sub { my ($w, @args) = @_; $w->do_routine($click, @args); $self->toggle_fold }, BUTTON1_CLICKED());
 
 	$win->set_binding(sub { $self->filter_form }, '/');
 	$win->set_binding(sub { $self->filter_form(new => 1) }, 'n');
@@ -215,7 +218,11 @@ sub run {
 	}
 	$cui->{-on_layout} = sub { $self->arrange };
 	# Curses::UI sets the mouse up again on each layout, without motion.
-	$cui->{-after_layout} = sub { $self->report_mouse_motion(1, 1) };
+	$cui->{-after_layout} = sub {
+		$self->report_mouse_motion(1, 1);
+		# The text wraps anew, so a selection would point at other text.
+		delete $_->{-selection} for grep { $_ } @{$self}{qw(pane_view detail_view log_view)};
+	};
 	$cui->{-on_mouse} = sub { $self->drag(@_) };
 	# Curses::UI checks the size only after it reads a key or times out, and waits
 	# for keys without a timeout when idle. A resize during a redraw would then
@@ -495,10 +502,48 @@ sub watch_inboxes {
 sub notify {
 	my ($self, $title, $body) = @_;
 	return if ($self->{store}->config->{desktop_notifications} // 'yes') =~ /^(?:no|off|false|0)$/i;
-	$self->{notify_send} //= (grep { -x "$_/notify-send" } split /:/, $ENV{PATH} // '') ? 1 : 0;
+	$self->{notify_send} //= in_path('notify-send') ? 1 : 0;
 	return if !$self->{notify_send};
 	$self->background(sub { system 'notify-send', '-a', 'tissues', $title, $body // '' });
 }
+
+# Whether a program is on the PATH.
+sub in_path {
+	my ($program) = @_;
+	return scalar grep { -x "$_/$program" } split /:/, $ENV{PATH} // '';
+}
+
+# Puts text on the clipboard, and on the primary selection where there is one:
+# with wl-copy, xclip, xsel or pbcopy, whichever is there. Else, and over ssh,
+# it asks the terminal to (OSC 52), which many terminals do.
+sub copy_text {
+	my ($self, $text) = @_;
+	return $self->message('Nothing to copy.') if !defined $text || $text !~ /\S/;
+	my $bytes = Encode::encode('UTF-8', $text);
+	my @ways = (
+		$ENV{WAYLAND_DISPLAY} ? [ ['wl-copy'], [ 'wl-copy', '--primary' ] ] : (),
+		$ENV{DISPLAY} ? ([ [ 'xclip', '-selection', 'clipboard' ], [ 'xclip', '-selection', 'primary' ] ],
+			[ [ 'xsel', '--clipboard', '--input' ], [ 'xsel', '--primary', '--input' ] ]) : (),
+		$^O eq 'darwin' ? [ ['pbcopy'] ] : (),
+	);
+	my ($way) = grep { in_path($_->[0][0]) } @ways;
+	$self->background(sub {
+		open STDOUT, '>', '/dev/null';
+		open STDERR, '>', '/dev/null';
+		for my $cmd (@$way) {
+			open my $to, '|-', @$cmd or next;
+			print {$to} $bytes;
+			close $to;
+		}
+	}) if $way;
+	if ((!$way || $ENV{SSH_TTY}) && -t STDOUT) {
+		require MIME::Base64;
+		syswrite STDOUT, "\e]52;c;" . MIME::Base64::encode_base64($bytes, '') . "\a";
+	}
+	my $n = length $text;
+	$self->message($n == 1 ? 'Copied 1 character.' : "Copied $n characters.");
+}
+
 
 ## Log
 
@@ -1298,8 +1343,16 @@ sub sort_by_click {
 # The mouse wheel scrolls a widget; a double click on a list row runs $open.
 sub bind_mouse {
 	my ($self, $w, $open) = @_;
-	$w->set_mouse_binding(sub { $w->process_bindings(KEY_UP) for 1 .. 3 }, BUTTON4_PRESSED());
-	$w->set_mouse_binding(sub { $w->process_bindings(KEY_DOWN) for 1 .. 3 }, wheel_down());
+	# The wheel moves three lines a notch. A text view scrolls; a list moves
+	# its highlight, and the reading pane follows once, not at each line.
+	my $wheel = sub {
+		my ($key) = @_;
+		return $w->scroll_by($key == KEY_UP ? -3 : 3) if $w->can('scroll_by');
+		{ local $self->{pane_hold} = 1; $w->process_bindings($key) for 1 .. 3 }
+		$self->pane_follow if $w == ($self->{items_lb} // 0);
+	};
+	$w->set_mouse_binding(sub { $wheel->(KEY_UP) }, BUTTON4_PRESSED());
+	$w->set_mouse_binding(sub { $wheel->(KEY_DOWN) }, wheel_down());
 	return if !$open;
 	my $click = $w->{-mousebindings}{ BUTTON1_CLICKED() };
 	$w->set_mouse_binding(sub { $w->do_routine($click, @_[1 .. $#_]); $open->() }, BUTTON1_DOUBLE_CLICKED());
@@ -1939,6 +1992,7 @@ sub build_log {
 	$v->set_binding('cursor-pagedown', KEY_SF);
 	$v->set_binding(sub { delete $self->{log_job}; delete $self->{log_due}; $self->{jobs_win}->focus; $self->{jobs_lb}->focus }, $ESC, KEY_LEFT, KEY_BACKSPACE, 'q');
 	$v->set_binding(sub { $self->load_log }, 'r', "\cR", KEY_F(5));
+	$self->bind_copy($v);
 	$v->set_binding(sub { $self->job_action($self->{log_job}, 'retry_job') }, 'R');
 	$v->set_binding(sub { $self->browse($self->{log_job}{url}, $self->{log_job}{name}) }, 'o');
 	$self->bind_mouse($v);
@@ -2133,8 +2187,15 @@ sub bind_viewer {
 	$view->set_binding($back, $ESC, KEY_LEFT, KEY_BACKSPACE);
 	$view->set_binding('loose-focus', "\t", KEY_BTAB);
 	$view->set_binding($reload, 'r', "\cR", KEY_F(5));
+	$self->bind_copy($view);
 	$self->bind_item_keys($view, $get);
 	$self->bind_mouse($view);
+}
+
+# y copies the selected text, or all of it when none is selected.
+sub bind_copy {
+	my ($self, $view) = @_;
+	$view->set_binding(sub { $self->copy_text($view->selected_text // $view->get) }, 'y');
 }
 
 # Opens an item: in the reading pane when it shows, otherwise full screen.
@@ -2237,19 +2298,36 @@ sub render {
 	}
 	# Comments, with what else happened between them, in time order.
 	my @history = @{ $d->{history} // [] };
+	my @label_rules;
 	if ($d->{comments} || @history) {
 		my @c = @{ $d->{comments} // [] };
 		my @events = sort { $a->[0] <=> $b->[0] } (map { [ epoch($_->{created}) // 0, 'c', $_ ] } @c), map { [ epoch($_->{created}) // 0, 'h', $_ ] } @history;
 		my $prev = '';
-		$text .= $section->('Comments (' . @c . ')' . (@history ? ' and history' : ''), join '', map {
+		$text .= $section->('Comments (' . @c . ')' . (@history ? ' and history' : ''), (join '', map {
 			my ($kind, $x) = @$_[1, 2];
-			my $out = $kind eq 'c' ? ($prev eq 'h' ? "\n" : '') . "\n$x->{author}, " . when($x->{created}) . ":\n$x->{body}\n"
-				: ($prev eq 'c' ? "\n" : '') . '· ' . join(' ', grep { defined } $x->{author}, $x->{text}) . ', ' . when($x->{created}) . "\n";
+			my $who = $x->{author} // 'someone';
+			my $out;
+			if ($kind eq 'c') {
+				$out = "\n\x{2500}\x{2500} $who  " . when($x->{created}) . "\n" . (($x->{body} // '') =~ s/\s+\z//r) . "\n";
+			} elsif (important_event($x->{text})) {
+				# What links or ends work gets a line of its own, as a comment does.
+				$kind = 'e';
+				my $lead = "\x{2500}\x{2500} $who ";
+				$out = "\n$lead$x->{text}  " . when($x->{created}) . "\n";
+				push @label_rules, $self->history_label_rules($d, $x, $lead);
+			} else {
+				my $lead = "· $who ";
+				$out = ($prev eq 'h' ? '' : "\n") . "$lead$x->{text} · " . ago($x->{created}) . "\n";
+				push @label_rules, $self->history_label_rules($d, $x, $lead);
+			}
 			$prev = $kind;
-			$out } @events);
+			$out } @events) =~ s/^\n//r);
 	}
 	my $ref = qr/(?:#|!|[A-Z][A-Z0-9]*-)\d+/;
+	# Other items, wherever they are named; first, so the title's stays bold.
+	my $items = qr/(?:[\w.-]+\/)*[\w.-]*[#!&]\d+|[A-Z][A-Z0-9]*-\d+/;
 	$view->{-rules} = [
+		[ qr/(?<![\w\/.-])($items)\b/, 'yellow' ],
 		[ qr/^(?:\* )?($ref)  /, 'yellow', 'bold' ],
 		[ qr/^(?:\* )?$ref  (.+)/, 'default', 'bold' ],
 		[ qr/^([A-Z][a-z]+(?: by)?:)\s/, $theme{dim} ],
@@ -2258,24 +2336,69 @@ sub render {
 		[ qr/^Approval:\s+(approved.*)/, 'green' ],
 		[ qr/^Merge:\s+(has conflicts)/, 'red' ],
 		[ qr/^Branch:\s+(.+)/, 'magenta' ],
+		# People are cyan, as in the list.
+		[ qr/^(?:Assignees|Reviewers):\s+(.+?)\s*$/, 'cyan' ],
+		[ qr/^(?:Author|Inbox):\s+([^\s,]+)/, 'cyan' ],
+		[ qr/(?<![\w.])(@[\w.-]*\w)/, 'cyan' ],
 		[ qr/^(?:Milestone|Assignees|Labels|Reviewers|Pipeline):\s+(none)\s*$/, $theme{dim} ],
 		[ qr/^Link:\s+(\S+)/, 'blue', 'underline' ],
 		(map { [ qr/^Labels:\s+(?:.*?, )?(\Q$_\E)(?=,|\s*$)/, $self->label_colour($d, $_) ] } @{ $d->{labels} // [] }),
 		[ qr/^(\*) $ref  /, 'yellow', 'bold' ],
 		[ qr/^((?:Description|Comments \(\d+\)(?: and history)?|Jobs|Failed jobs|Merge requests|Pull requests|Subtasks|Changes \(\d+ files\))\b.*?)\s*$/, 'yellow', 'bold' ],
 		[ qr/^(-{5,})/, $theme{dim} ],
+		[ qr/^(  >) /, $theme{dim} ],
+		# Routine history: dim, but for who did it, who it was for, and labels.
 		[ qr/^(· .*)$/, $theme{dim} ],
-		[ qr/^(  > .*)$/, 'cyan' ],
-		[ qr/^(\S+), (\d{4}-\d\d-\d\d \d\d:\d\d):\s*$/, 'green', 'bold' ],
+		[ qr/^· (\S+)/, 'cyan' ],
+		[ qr/^· \S+ (?:.*? )?(?:assigned to|unassigned|review from|asked) (\w[\w.-]*)/, 'cyan' ],
+		# A comment, or an event that links or ends work, starts with a line:
+		# who, what happened, when.
+		[ qr/^(\x{2500}\x{2500}) \S/, $theme{dim} ],
+		[ qr/^\x{2500}\x{2500} (\S+)/, 'cyan', 'bold' ],
+		[ qr/^\x{2500}\x{2500} .*?  (\d{4}-\d\d-\d\d \d\d:\d\d.*?)(?: (\x{2500}+))?\s*$/, $theme{dim} ],
+		[ qr/^· \S+ .*?(?<![\w\/.-])($items)\b/, 'yellow' ],
+		@label_rules,
 		[ qr/^(\+\d+)\s+(-\d+)/, 'green' ],
 		[ qr/^\+\d+\s+(-\d+)/, 'red' ],
 		$self->sign_rules,
 		[ qr/`[^`]+`/, 'magenta' ],
 	];
-	$view->title("$d->{ref} $d->{title}");
+	$view->{-fill} = qr/^\x{2500}\x{2500} /;
+	# One draw: setting the title quietly, as text() draws.
+	$view->{-title} = "$d->{ref} $d->{title}";
 	$view->text($text);
-	$view->intellidraw;
 }
+
+# History that links an item to others, or closes, reopens or merges it, in
+# the words of each tracker. It shows as a line of its own, as a comment does.
+sub important_event {
+	my ($text) = @_;
+	return ($text // '') =~ /^(?:mentioned in|referenced in|marked (?:this \S+ )?as (?:related|a duplicate|duplicate|not a duplicate|blocking|blocked)|closed|reopened|merged|moved (?:from|to)|linked|removed link|resolved|unresolved|transferred|approved|requested changes|added \S+ as (?:parent|child)|removed (?:parent|child))\b/;
+}
+
+# Rules that colour the labels a history entry names, each in its colour, on
+# the line that starts with $lead. Trackers that give no colours get the
+# item's, for the labels it still has.
+sub history_label_rules {
+	my ($self, $d, $x, $lead) = @_;
+	my $text = $x->{text} // return;
+	my $given = $x->{labels};
+	my @labels = $given ? @$given
+		: $text =~ /\blabels?\b/ ? map { [ $_, undef ] } grep { $text =~ /(?<![\w-])\Q$_\E(?![\w-])/ } @{ $d->{labels} // [] }
+		: ();
+	my ($pos, @rules) = (0);
+	for my $l (@labels) {
+		my ($name, $colour) = @$l;
+		my $at = index $text, $name, $pos;
+		next if $at < 0;
+		my $before = substr $text, 0, $at;
+		push @rules, [ qr/^\Q$lead$before\E(\Q$name\E)/, App::Tissues::UI::Paint::readable($colour) // $self->label_colour($d, $name) ];
+		# Given labels come in the order the text names them.
+		$pos = $at + length $name if $given;
+	}
+	return @rules;
+}
+
 
 # Colours for the pipeline signs in a text.
 sub sign_rules {
@@ -2310,6 +2433,7 @@ sub show_in_pane {
 # then in full once the cursor has rested on it for a moment.
 sub pane_follow {
 	my ($self) = @_;
+	return if $self->{pane_hold};
 	return if $self->pane eq 'off';
 	my $item = $self->current_item or do {
 		$self->{pane_view}->text('Move to an item to see it here.') if !$self->{pane_item};
@@ -2461,10 +2585,75 @@ sub resize_focused {
 	}
 }
 
+# The text views now on screen: the reading pane, the full-screen item, the log.
+sub shown_viewers {
+	my ($self) = @_;
+	my $top = $self->{cui}->getfocusobj // return;
+	return grep { $_ && !$_->hidden && $_->{-parent} == $top } @{$self}{qw(pane_view detail_view log_view)};
+}
+
+# Selecting text with the mouse in a text view: press, drag, release. The
+# text is copied on release. Returns undef for events it leaves to others.
+sub select_text {
+	my ($self, $e) = @_;
+	my $b = $e->{-bstate};
+	if ($b & (Curses::BUTTON1_PRESSED() | BUTTON1_CLICKED())) {
+		# A new press or click clears the last selection.
+		for my $v (grep { $_ && $_->{-selection} } @{$self}{qw(pane_view detail_view log_view)}) {
+			delete $v->{-selection};
+			$v->intellidraw;
+		}
+		delete $self->{selecting};
+		return undef if !($b & Curses::BUTTON1_PRESSED());
+		for my $v ($self->shown_viewers) {
+			my $at = $v->text_at($e->{-x}, $e->{-y}) or next;
+			$self->{selecting} = { view => $v, from => $at };
+			last;
+		}
+		# The press goes on, so the view still gets focus.
+		return undef;
+	}
+	my $s = $self->{selecting} or return undef;
+	my $done = $b & Curses::BUTTON1_RELEASED();
+	return 1 if !$done && !($b & Curses::REPORT_MOUSE_POSITION());
+	my $v = $s->{view};
+	# Dragged above or below the view, the text scrolls.
+	$v->{-canvasscr}->getbegyx(my $top, my $left);
+	$v->process_bindings($e->{-y} < $top ? KEY_UP : KEY_DOWN) if !$done && ($e->{-y} < $top || $e->{-y} >= $top + $v->canvasheight);
+	my $at = $v->text_at($e->{-x}, $e->{-y}, 1) or return 1;
+	$v->{-selection} = [ $s->{from}, $at ];
+	if ($done) {
+		delete $self->{selecting};
+		if ($at->[0] == $s->{from}[0] && $at->[1] == $s->{from}[1]) {
+			delete $v->{-selection};
+		} else {
+			$self->copy_text($v->selected_text);
+		}
+	}
+	$v->intellidraw;
+	return 1;
+}
+
+# A click on the column names sorts by that column. Curses::UI sends the list
+# no event there, as the names are in its padding, outside its canvas.
+sub header_click {
+	my ($self, $e) = @_;
+	return undef if !($e->{-bstate} & BUTTON1_CLICKED());
+	my $l = $self->{items_lb} or return undef;
+	return undef if $l->hidden || ($self->{cui}->getfocusobj // 0) != $l->{-parent};
+	my $p = $l->windowparameters('-canvasscr');
+	return undef if $e->{-y} != $p->{-y} - 1 || $e->{-x} < $p->{-x} || $e->{-x} >= $p->{-x} + $p->{-w};
+	$self->sort_by_click($e->{-x} - $p->{-x});
+	return 1;
+}
+
 # Dragging a divider with the mouse: pressed on it, released where it goes.
 # Returns true when the event was for a divider.
 sub drag {
 	my ($self, $e) = @_;
+	return 1 if $self->header_click($e);
+	my $selecting = $self->select_text($e);
+	return $selecting if defined $selecting;
 	my $d = $self->{dividers} or return;
 	if ($e->{-bstate} & Curses::BUTTON1_PRESSED()) {
 		my $in_height = $e->{-y} >= $d->{top} && $e->{-y} < $d->{top} + $d->{height};

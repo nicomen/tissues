@@ -188,16 +188,90 @@ sub draw {
 package App::Tissues::UI::Viewer;
 # A TextViewer that colours what it shows with -rules: [regex, colour, attribute...].
 # A regex with groups colours the groups, one without colours the whole match.
+# Lines that match -fill go on as a thin line to the right edge.
+# Text can be selected with the mouse: -selection holds the two ends, each
+# [line, column] in -scr_lines, and shows reversed.
 use parent -norequire, 'Curses::UI::TextViewer';
 use Curses qw(doupdate);
 BEGIN { require Curses::UI::TextViewer }
 $INC{'App/Tissues/UI/Viewer.pm'} = __FILE__;
+use List::Util qw(min max);
+
+# Scrolls by $n lines, up when $n is negative: in one step, and without
+# the beep TextViewer gives at either end.
+sub scroll_by {
+	my ($this, $n) = @_;
+	my $max = max(0, @{ $this->{-scr_lines} // [] } - $this->canvasheight);
+	my $to = min($max, max(0, $this->{-yscrpos} + $n));
+	return if $to == $this->{-yscrpos};
+	$this->{-yscrpos} = $this->{-ypos} = $to;
+	$this->intellidraw;
+}
+
+# New text clears the selection, which pointed into the old.
+sub text {
+	my $this = shift;
+	delete $this->{-selection} if defined $_[0];
+	return $this->SUPER::text(@_);
+}
+
+# The selection's ends, first one first, or nothing.
+sub selection {
+	my ($this) = @_;
+	my $s = $this->{-selection} or return;
+	return sort { $a->[0] <=> $b->[0] || $a->[1] <=> $b->[1] } @$s;
+}
+
+# The [line, column] in -scr_lines at screen position $x, $y, or nothing when
+# that is outside the text. With $clamp, a position outside gives the
+# nearest one inside.
+sub text_at {
+	my ($this, $x, $y, $clamp) = @_;
+	my $scr = $this->{-canvasscr} or return;
+	my $lines = $this->{-scr_lines} or return;
+	return if !@$lines;
+	$scr->getbegyx(my $top, my $left);
+	my ($row, $col) = ($y - $top, $x - $left);
+	my ($h, $w) = ($this->canvasheight, $this->canvaswidth);
+	return if !$clamp && ($row < 0 || $col < 0 || $row >= $h || $col >= $w);
+	($row, $col) = (0, 0) if $row < 0;
+	($row, $col) = ($h - 1, $w - 1) if $row >= $h;
+	$col = 0 if $col < 0;
+	$col = $w - 1 if $col >= $w;
+	my $i = $row + $this->{-yscrpos};
+	($i, $col) = ($#$lines, $w - 1) if $i > $#$lines;
+	return [ $i, $col ];
+}
+
+# The selected text, lines joined as they were before wrapping.
+sub selected_text {
+	my ($this) = @_;
+	my @s = $this->selection or return;
+	my $text = '';
+	for my $i ($s[0][0] .. $s[1][0]) {
+		my $line = $this->{-scr_lines}[$i] // next;
+		my $from = $i == $s[0][0] ? $s[0][1] : 0;
+		my $to = $i == $s[1][0] ? $s[1][1] + 1 : length $line;
+		$text .= substr $line, $from, $to - $from if $from < length $line;
+	}
+	$text =~ s/[ \t]+$//mg;
+	return $text;
+}
 
 sub draw {
 	my ($this, $no_doupdate) = @_;
 	$this->SUPER::draw(1) or return $this;
+	my $scr = $this->{-canvasscr};
+	my $width = $this->canvaswidth;
+	if (my $fill = $this->{-fill}) {
+		for my $y (0 .. $this->canvasheight - 1) {
+			my $line = $this->{-scr_lines}[ $y + $this->{-yscrpos} ] // next;
+			$line =~ $fill or next;
+			my $x = length($line =~ s/\s+\z//r) + 1;
+			$scr->addstring($y, $x, "\x{2500}" x ($width - $x)) if $x < $width;
+		}
+	}
 	if (my $rules = $this->{-rules}) {
-		my $scr = $this->{-canvasscr};
 		for my $y (0 .. $this->canvasheight - 1) {
 			my $line = $scr->instring($y, 0) // '';
 			my @spans;
@@ -211,8 +285,18 @@ sub draw {
 			}
 			App::Tissues::UI::Paint::paint($scr, $y, \@spans);
 		}
-		$scr->noutrefresh;
 	}
+	if (my @s = $this->selection) {
+		for my $y (0 .. $this->canvasheight - 1) {
+			my $i = $y + $this->{-yscrpos};
+			next if $i < $s[0][0] || $i > $s[1][0];
+			my $from = $i == $s[0][0] ? $s[0][1] : 0;
+			my $len = length(($this->{-scr_lines}[$i] // '') =~ s/\n\z//r);
+			my $to = min($i == $s[1][0] ? $s[1][1] + 1 : $len, $len, $width);
+			App::Tissues::UI::Paint::paint($scr, $y, [ [ $from, $to - $from, 'default', 'reverse' ] ]);
+		}
+	}
+	$scr->noutrefresh;
 	doupdate() unless $no_doupdate;
 	return $this;
 }
