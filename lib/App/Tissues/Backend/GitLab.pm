@@ -6,6 +6,7 @@ use strict;
 use warnings;
 use parent 'App::Tissues::Backend';
 use App::Tissues::Filter 'filter_type';
+use App::Tissues::Time 'epoch';
 
 # GraphQL types of the workItems arguments a filter can use.
 my %arg_type = (
@@ -619,7 +620,8 @@ sub comments_of {
 # What happened to an item: the system notes of a list of discussion nodes.
 sub history_of {
 	my ($self, $discussions) = @_;
-	[ map { { author => $_->{author}{username}, created => $_->{createdAt}, text => $self->note_text($_) } }
+	[ map { my $labels = note_labels($_);
+		{ author => $_->{author}{username}, created => $_->{createdAt}, text => $self->note_text($_), $labels ? (labels => $labels) : () } }
 		grep { $_->{system} } $self->notes_of($discussions) ];
 }
 
@@ -630,9 +632,7 @@ sub note_text {
 	my ($t) = ($n->{bodyHtml} // '') =~ m{<p[^>]*>(.*?)</p>}s;
 	$t //= (split /\n/, $n->{body} // '')[0] // '';
 	$t =~ s/<[^>]*>//g;
-	$t =~ s/&#x([0-9a-f]+);/chr hex $1/gie;
-	$t =~ s/&#(\d+);/chr $1/ge;
-	$t =~ s/&(lt|gt|quot|amp);/{ lt => '<', gt => '>', quot => '"', amp => '&' }->{$1}/ge;
+	$t = unhtml($t);
 	$t =~ s/\[([^\]]*)\]\([^)]*\)/$1/g;
 	$t =~ s/\*\*//g;
 	$t =~ s/(^|\s)[~@]"([^"]+)"/$1$2/g;
@@ -645,6 +645,27 @@ sub note_text {
 	$t =~ s/\s+/ /g;
 	$t =~ s/^ | $//g;
 	return lcfirst $t;
+}
+
+# The labels a system note names, as [name, colour], in the order it names
+# them. Two labels can share a name, as a group's and a project's can.
+sub note_labels {
+	my ($n) = @_;
+	my ($p) = ($n->{bodyHtml} // '') =~ m{<p[^>]*>(.*?)</p>}s or return undef;
+	my @labels;
+	while ($p =~ m{<span class="gl-label-text[^"]*"[^>]*?style="background-color: (#[0-9a-f]{6})"[^>]*>([^<]*)</span>}gi) {
+		push @labels, [ unhtml($2), lc $1 ];
+	}
+	return @labels ? \@labels : undef;
+}
+
+# Text with HTML's entities turned back into characters.
+sub unhtml {
+	my ($t) = @_;
+	$t =~ s/&#x([0-9a-f]+);/chr hex $1/gie;
+	$t =~ s/&#(\d+);/chr $1/ge;
+	$t =~ s/&(lt|gt|quot|amp);/{ lt => '<', gt => '>', quot => '"', amp => '&' }->{$1}/ge;
+	return $t;
 }
 
 sub item {
@@ -678,6 +699,7 @@ GQL
 	$d->{comments} = $self->comments_of($w{discussions}{nodes});
 	# The newest 100 changes, oldest first.
 	$d->{history} = $self->history_of([ reverse @{ $w{history}{nodes} // [] } ]);
+	$self->add_state_events($d, $self->project_api($item) . "/issues/$item->{number}") if $item->{number} && ($d->{ref} // '') !~ /^&/;
 	my %seen;
 	$d->{mrs} = [ grep { !$seen{"$_->{project}$_->{ref}"}++ } map { $self->mr_brief($_) }
 		(map { $_->{mergeRequest} // () } @{ $w{closingMergeRequests}{nodes} // [] }),
@@ -693,6 +715,25 @@ GQL
 	$d->{_statuses} = [ map { { id => $_->{id}, name => $_->{name} } } @{ $def ? $def->{allowedStatuses} : [] } ];
 	return $d;
 }
+
+# Closes, reopens and merges. GitLab keeps these as state events rather than
+# notes, so they come from REST and join the history in time order. One that
+# a note already tells, as older items have, is left out.
+sub add_state_events {
+	my ($self, $d, $path) = @_;
+	my $events = eval { $self->rest(GET => "$path/resource_state_events?per_page=100") };
+	return if ref $events ne 'ARRAY';
+	my @history = @{ $d->{history} // [] };
+	for my $e (@$events) {
+		my $state = $e->{state} // next;
+		my $at = epoch($e->{created_at}) // 0;
+		next if grep { ($_->{text} // '') =~ /^\Q$state\E\b/ && abs((epoch($_->{created}) // 0) - $at) < 120 } @history;
+		push @history, { author => $e->{user} && $e->{user}{username}, created => $e->{created_at},
+			text => $state . ($e->{source_commit} ? ' via commit ' . substr($e->{source_commit}, 0, 8) : '') };
+	}
+	$d->{history} = [ sort { (epoch($a->{created}) // 0) <=> (epoch($b->{created}) // 0) } @history ];
+}
+
 
 # A merge request's detail: description, comments, changes, approvals and
 # the jobs of its head pipeline, in one request.
@@ -711,6 +752,7 @@ GQL
 	$d->{description} = $n->{description} // '';
 	$d->{comments} = $self->comments_of($n->{discussions}{nodes});
 	$d->{history} = $self->history_of($n->{discussions}{nodes});
+	$self->add_state_events($d, $self->mr_api($item));
 	$d->{changes} = [ map { { path => $_->{path}, additions => $_->{additions}, deletions => $_->{deletions} } }
 		@{ $n->{diffStats} // [] } ];
 	$d->{approved_by} = [ map { $_->{username} } @{ $n->{approvedBy}{nodes} // [] } ];

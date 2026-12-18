@@ -526,7 +526,8 @@ sub _history {
 	for my $e (@$timeline) {
 		my $how = $event_text{ $e->{event} // '' } or next;
 		my $text = $how->($e, $project) // next;
-		push @h, { author => _login($e->{actor} || $e->{user}) || undef, created => $e->{created_at} // $e->{submitted_at}, text => $text };
+		push @h, { author => _login($e->{actor} || $e->{user}) || undef, created => $e->{created_at} // $e->{submitted_at}, text => $text,
+			$e->{label} && $e->{label}{color} ? (labels => [ [ $e->{label}{name}, '#' . lc $e->{label}{color} ] ]) : () };
 	}
 	return \@h;
 }

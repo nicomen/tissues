@@ -307,7 +307,7 @@ subtest 'GitLab history' => sub {
 			{ discussions => { nodes => [ $note->(0, 'A comment', undef, 'bob', 't1') ] },
 			  history => { nodes => [
 				$note->(1, 'changed milestone to /grp%"v 2"', undef, 'alice', 't4'),
-				$note->(1, 'added ~1066 label', '<p dir="auto">added <span class="gl-label"><a href="/x"><span class="gl-label-text">bug</span></a></span> label</p>', 'alice', 't3'),
+				$note->(1, 'added ~1066 label', '<p dir="auto">added <span class="gl-label"><a href="/x"><span class="gl-label-text" style="background-color: #D9534F">bug</span></a></span> label</p>', 'alice', 't3'),
 				$note->(1, 'assigned to @carol', undef, 'alice', 't2'),
 			] } } ] };
 	my $mr = { id => 'gid://gitlab/MergeRequest/9', iid => '12', title => 'Fix it', webUrl => 'https://x/12', state => 'opened', reference => 'grp/proj!12',
@@ -319,7 +319,16 @@ subtest 'GitLab history' => sub {
 			$note->(1, 'changed title from **a** to **b**', undef, 'bob', 't4'),
 			$note->(1, 'mentioned in merge request other!3', undef, 'bob', 't5'),
 		] } };
-	my ($b, $asked) = fake_gitlab({ data => { workItem => $issue } }, { data => { project => { mergeRequest => $mr } } });
+	my $closed = { id => 'gid://gitlab/WorkItem/51', iid => '6', title => 'Old', webUrl => 'https://x/6', state => 'OPEN', updatedAt => 'u',
+		namespace => { fullPath => 'grp/proj' }, author => { username => 'bob' }, createdAt => 'c',
+		workItemType => { widgetDefinitions => [] },
+		widgets => [ { description => 'd' }, { discussions => { nodes => [] },
+			history => { nodes => [ $note->(1, 'closed', undef, 'alice', '2026-01-01T10:00:00Z') ] } } ] };
+	my $by = sub { { state => $_[0], user => { username => $_[1] }, created_at => $_[2], source_commit => $_[3] } };
+	my ($b, $asked) = fake_gitlab({ data => { workItem => $issue } }, { data => { project => { mergeRequest => $mr } } },
+		[ $by->('merged', 'bob', '2026-01-02T00:00:00Z') ],
+		{ data => { workItem => $closed } },
+		[ $by->('closed', 'alice', '2026-01-01T11:00:30+01:00'), $by->('reopened', 'bob', '2026-01-03T00:00:00Z'), $by->('closed', 'bob', '2026-01-04T00:00:00Z', 'abcdef1234567') ]);
 	my $d = $b->item({ kind => 'issue', id => 'gid://gitlab/WorkItem/50', ref => '#5' });
 	my $q = JSON::PP->new->decode($asked->[0]{input})->{query};
 	like($q, qr/discussions\(first: 100, filter: ONLY_COMMENTS\)/, 'comments asked for as before');
@@ -327,14 +336,18 @@ subtest 'GitLab history' => sub {
 	is_deeply($d->{comments}, [ { author => 'bob', created => 't1', body => 'A comment' } ], 'comments unchanged');
 	is_deeply($d->{history}, [
 		{ author => 'alice', created => 't2', text => 'assigned to carol' },
-		{ author => 'alice', created => 't3', text => 'added bug label' },
+		{ author => 'alice', created => 't3', text => 'added bug label', labels => [ [ 'bug', '#d9534f' ] ] },
 		{ author => 'alice', created => 't4', text => 'changed milestone to v 2' },
 	], 'history oldest first, label names from the HTML');
 	$d = $b->item({ kind => 'mr', project => 'grp/proj', number => '12', ref => '!12' });
-	is(scalar @$asked, 2, 'one request for each detail');
+	is(scalar @$asked, 3, 'the merge request asks for its state events too');
+	like(join(' ', @{ $asked->[2]{cmd} }), qr{merge_requests/12/resource_state_events}, 'from REST');
 	is_deeply($d->{comments}, [ { author => 'carol', created => 't2', body => 'Looks good' } ], 'merge request comments');
 	is_deeply([ map { $_->{text} } @{ $d->{history} } ],
-		[ 'added 2 commits', 'marked as ready', 'changed the title', 'mentioned in other!3' ], 'merge request history');
+		[ 'added 2 commits', 'marked as ready', 'changed the title', 'mentioned in other!3', 'merged' ], 'merge request history');
+	$d = $b->item({ kind => 'issue', id => 'gid://gitlab/WorkItem/51', ref => '#6', number => 6, project => 'grp/proj' });
+	is_deeply([ map { "$_->{author} $_->{text}" } @{ $d->{history} } ],
+		[ 'alice closed', 'bob reopened', 'bob closed via commit abcdef12' ], 'closes and reopens join the history, once each');
 };
 
 done_testing;
