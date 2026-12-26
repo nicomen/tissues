@@ -497,16 +497,71 @@ sub watch_inboxes {
 	}, sub { alarm 300 });
 }
 
-# A desktop notification, when notify-send is there and the config doesn't
-# say desktop_notifications: no.
+# A desktop notification, unless the config says desktop_notifications: no.
+# In Epiton, a click on it brings up the tab tissues runs in. Terminals that
+# take notifications as escape codes get one, which they tie to the tab.
+# Elsewhere it goes through notify-send, when that is there.
 sub notify {
 	my ($self, $title, $body) = @_;
+	$body //= '';
 	return if ($self->{store}->config->{desktop_notifications} // 'yes') =~ /^(?:no|off|false|0)$/i;
+	my $pane = $ENV{EPITON_PANE_ID};
+	if (!($pane && $pane =~ /^\d+\z/)) {
+		my $osc = terminal_notification($title, $body);
+		return terminal_escape($osc) if $osc;
+	}
 	$self->{notify_send} //= in_path('notify-send') ? 1 : 0;
 	return if !$self->{notify_send};
-	$self->background(sub { system 'notify-send', '-a', 'tissues', $title, $body // '' });
+	my @send = ('notify-send', '-a', 'tissues');
+	return detach(sub { exec @send, $title, $body }) if !$pane || !in_path('gdbus');
+	# --wait keeps notify-send until the notification goes, and it prints
+	# the action when it is clicked.
+	detach(sub {
+		open my $from, '-|', @send, '--action=default=Show', '--wait', $title, $body or return;
+		my $action = <$from> // '';
+		close $from;
+		exec 'gdbus', 'call', '--session', '--dest', 'io.github.nicomen.Epiton', '--object-path', '/io/github/nicomen/Epiton',
+			'--method', 'org.freedesktop.Application.ActivateAction', 'show-pane', "[<uint64 $pane>]", '{}'
+			if $action =~ /^default\b/;
+	});
 }
 
+# The escape code for a notification, in terminals known to show one: OSC 777
+# with a title, or OSC 9 with the text alone. Undef elsewhere, as other
+# terminals may print it.
+sub terminal_notification {
+	my ($title, $body) = map { s/[\x00-\x1f\x7f]+/ /gr =~ s/^\s+|\s+$//gr } @_;
+	my $program = $ENV{TERM_PROGRAM} // '';
+	return "\e]777;notify;" . ($title =~ tr/;/,/r) . ";$body\a"
+		if $program =~ /^(?:ghostty|WezTerm)$/ || ($ENV{TERM} // '') =~ /^foot/;
+	return "\e]9;" . join(': ', grep { $_ ne '' } $title, $body) . "\a"
+		if $program eq 'iTerm.app' || $ENV{KITTY_WINDOW_ID};
+	return;
+}
+
+# Writes an escape code to the terminal, past curses, which only draws.
+sub terminal_escape {
+	my ($code) = @_;
+	syswrite STDOUT, Encode::encode('UTF-8', $code) if -t STDOUT;
+}
+
+# Runs $work in a process of its own that nothing waits for, such as one that
+# lasts until a notification goes. Its output goes nowhere.
+sub detach {
+	my ($work) = @_;
+	my $pid = fork // return;
+	if (!$pid) {
+		POSIX::setsid();
+		if (!fork) {
+			open STDIN, '<', '/dev/null';
+			open STDOUT, '>', '/dev/null';
+			open STDERR, '>', '/dev/null';
+			eval { $work->() };
+		}
+		POSIX::_exit(0);
+	}
+	waitpid $pid, 0;
+}
 # Whether a program is on the PATH.
 sub in_path {
 	my ($program) = @_;
@@ -536,9 +591,9 @@ sub copy_text {
 			close $to;
 		}
 	}) if $way;
-	if ((!$way || $ENV{SSH_TTY}) && -t STDOUT) {
+	if (!$way || $ENV{SSH_TTY}) {
 		require MIME::Base64;
-		syswrite STDOUT, "\e]52;c;" . MIME::Base64::encode_base64($bytes, '') . "\a";
+		terminal_escape("\e]52;c;" . MIME::Base64::encode_base64($bytes, '') . "\a");
 	}
 	my $n = length $text;
 	$self->message($n == 1 ? 'Copied 1 character.' : "Copied $n characters.");

@@ -91,7 +91,9 @@ white, grey) or as C<#rrggbb>:
     review: '#e5c07b'
 
 The Inbox under My work is checked every 5 minutes, and something new in
-it shows as a desktop notification, when C<notify-send> is installed.
+it shows as a desktop notification. In Epiton, clicking it brings up the
+tab tissues runs in. In foot, Ghostty, WezTerm, kitty and iTerm2 the
+terminal shows it. Elsewhere it needs C<notify-send>.
 C<desktop_notifications: no> turns that off.
 
 =head2 Signing in
